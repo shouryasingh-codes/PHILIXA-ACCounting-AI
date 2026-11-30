@@ -455,6 +455,15 @@
     }
     flushPara();
   }
+  function fmtInrCompact(raw) {
+    const s = String(raw ?? '').trim().replace(/^₹\s*/, '');
+    const m = /^(-?)(\d+)(\.\d+)?$/.exec(s);
+    if (!m) return s || '0';
+    const [, sign, intPart, decPart = ''] = m;
+    if (intPart.length <= 3) return `${sign}${intPart}${decPart}`;
+    const head = intPart.slice(0, -3).replace(/\B(?=(\d{2})+(?!\d))/g, ',');
+    return `${sign}${head},${intPart.slice(-3)}${decPart}`;
+  }
   function displayTextFor(data, text) {
     const results = data?.stock_results;
     if (Array.isArray(results) && results.some(r => r.status === 'all' && r.items?.length)) {
@@ -464,6 +473,15 @@
       if (partial) return `Verified companies mein **${totalItems} stock items** mile — kuch companies verify nahi ho payin; details neeche hain:`;
       if (hasSaved) return `Aapke Tally mein **${totalItems} stock items** hain (last synced data ke saath) — neeche puri list dekh sakte hain:`;
       return `Aapke live Tally mein **${totalItems} stock items** mile — neeche closing stock ke saath puri list hai:`;
+    }
+    if (data?.response_kind === 'purchase_history' && Array.isArray(data?.history_summary) && data.history_summary.length) {
+      const supCount = new Set(data.history_summary.map(r => r.supplier).filter(Boolean)).size;
+      const itemCount = data.history_summary.length;
+      const totalPart = data.total_amount ? `, total **₹${fmtInrCompact(data.total_amount)}**` : '';
+      if (data.supplier) return `**${data.supplier}** se purchases (**${itemCount} ${itemCount === 1 ? 'item' : 'items'}**${totalPart}):`;
+      if (data.item_name) return `**${data.item_name}** purchase history (**${supCount} ${supCount === 1 ? 'supplier' : 'suppliers'}**${totalPart}):`;
+      const co = data.company || 'Tally';
+      return `**${co}** ki purchase history — **${supCount} suppliers**, **${itemCount} items**${totalPart}:`;
     }
     if (data?.tasks && typeof text === 'string') return text.split('\n')[0];
     return text;

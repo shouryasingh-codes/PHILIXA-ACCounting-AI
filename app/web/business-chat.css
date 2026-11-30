@@ -454,6 +454,34 @@ body { margin: 0; background: #fff; }
 .business-stock-note { margin:0;padding:10px 14px;font-size:12.5px;color:#637369; }
 @media(max-width:600px){ .business-stock-head,.business-stock-table td,.business-stock-table th{padding-left:11px;padding-right:11px;} }
 
+.business-history-card { flex-basis:100%;width:100%;border:1px solid #d6e2da;border-radius:14px;background:#ffffff;overflow:hidden;box-shadow:0 2px 10px rgba(26,58,41,0.04);white-space:normal; }
+.business-history-head { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:12px 14px;background:#f7faf8;border-bottom:1px solid #e4ece6; }
+.business-history-meta { display:flex;flex-wrap:wrap;align-items:center;gap:10px; }
+.business-stock-pill.is-partial { background:#fef3d8;color:#8a5b00;border:1px solid #f2d590; }
+.business-history-total { font-variant-numeric:tabular-nums;font-size:13px;font-weight:700;padding:3px 10px;border-radius:999px;background:#1d563a;color:#ffffff; }
+.business-history-warn { padding:8px 14px;background:#fff8e6;border-bottom:1px solid #f0dfae;color:#7a5100;font-size:12px;line-height:1.45; }
+.business-history-supplier + .business-history-supplier { border-top:1px solid #e4ece6; }
+.business-history-sup-head { display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:9px 14px;background:#fbfdfb;border-bottom:1px solid #eef3ef; }
+.business-history-sup-name { font-size:13.5px;font-weight:650;color:#1d3b2b; }
+.business-history-sup-total { font-variant-numeric:tabular-nums;font-size:12.5px;font-weight:600;color:#395243; }
+.business-history-badge-partial { font-size:10.5px;font-weight:600;padding:1px 7px;border-radius:999px;background:#fef3d8;color:#8a5b00;border:1px solid #f2d590; }
+.business-history-table-wrap { overflow-x:auto; }
+.business-history-item-title { font-weight:500;color:#1f2d25;overflow-wrap:anywhere;padding-right:10px; }
+.business-history-item-sub { font-size:11.5px;color:#6c7b71;margin-top:2px; }
+.business-history-rate { font-variant-numeric:tabular-nums;color:#4a5b50;font-size:12.5px;white-space:nowrap; }
+.business-history-amount { font-variant-numeric:tabular-nums;color:#153625;font-weight:650; }
+.business-history-bills { border-top:1px solid #e4ece6;background:#fafcfb; }
+.business-history-bills > summary { cursor:pointer;padding:10px 14px;font-size:12.5px;font-weight:600;color:#1d563a;user-select:none; }
+.business-history-bills > summary:hover { background:#f1f6f3; }
+.business-history-bills-wrap { overflow-x:auto;max-height:320px;border-top:1px solid #e8efe9;background:#ffffff; }
+.business-history-bills-table { font-size:12.5px; }
+.business-history-bill-date { white-space:nowrap;color:#4a5b50; }
+.business-history-ref { font-size:11.5px;background:#eef3f0;color:#274434;padding:1px 6px;border-radius:5px; }
+.business-history-ref-missing { font-size:11.5px;color:#8a6a2a;font-style:italic; }
+.business-history-foot { display:flex;justify-content:flex-end;padding:8px 14px;background:#f7faf8;border-top:1px solid #e6eee8; }
+.business-history-csv-btn { padding:5px 11px !important;font-size:12px !important;border-radius:8px !important;margin:0 !important; }
+@media(max-width:600px){ .business-history-head,.business-history-sup-head,.business-history-warn,.business-history-bills > summary,.business-history-foot{padding-left:11px;padding-right:11px;} }
+
 .purchase-date-row { display:flex; gap:6px; align-items:center; width:100%; }
 .purchase-date-row input { flex:1; min-width:0; }
 .purchase-today-btn { padding:6px 10px !important; font-size:12px !important; margin:0 !important; white-space:nowrap; border-radius:7px !important; }

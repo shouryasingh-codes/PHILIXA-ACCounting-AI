@@ -520,6 +520,294 @@
         renderMessageText(summary);
       }
     }
+    if(data.response_kind==='purchase_history'&&Array.isArray(data.history_summary)&&data.history_summary.length){
+      const MONTHS=['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+      const fmtInr=raw=>{
+        const s=String(raw??'').trim().replace(/^₹\s*/,'');
+        const m=/^(-?)(\d+)(\.\d+)?$/.exec(s);
+        if(!m)return s||'0';
+        const [,sign,intPart,decPart='']=m;
+        if(intPart.length<=3)return `${sign}${intPart}${decPart}`;
+        const head=intPart.slice(0,-3).replace(/\B(?=(\d{2})+(?!\d))/g,',');
+        return `${sign}${head},${intPart.slice(-3)}${decPart}`;
+      };
+      const fmtDate=iso=>{
+        const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso||'').trim());
+        if(!m)return String(iso||'');
+        const mon=MONTHS[Number(m[2])-1];
+        return mon?`${m[3]} ${mon} ${m[1]}`:String(iso);
+      };
+      const fmtRange=period=>{
+        const f=period?.from_date||period?.from,t=period?.to_date||period?.to;
+        if(!f||!t)return '';
+        const fm=/^(\d{4})-(\d{2})-(\d{2})$/.exec(f),tm=/^(\d{4})-(\d{2})-(\d{2})$/.exec(t);
+        if(fm&&tm&&fm[1]===tm[1]){
+          const m1=MONTHS[Number(fm[2])-1],m2=MONTHS[Number(tm[2])-1];
+          if(m1&&m2)return `${fm[3]} ${m1} – ${tm[3]} ${m2} ${tm[1]}`;
+        }
+        return `${fmtDate(f)} – ${fmtDate(t)}`;
+      };
+      const summary=data.history_summary;
+      const records=Array.isArray(data.history_records)?data.history_records:[];
+      const partialMap=data.partial_suppliers||{};
+      const failedList=Array.isArray(data.failed_suppliers)?data.failed_suppliers:[];
+      const failedSet=new Set(failedList);
+      const card=document.createElement('div');
+      card.className='business-history-card';
+
+      const head=document.createElement('div');
+      head.className='business-history-head';
+      const titleWrap=document.createElement('div');
+      titleWrap.className='business-stock-title-wrap';
+      const coName=document.createElement('strong');
+      coName.className='business-stock-co-name';
+      coName.textContent=data.company||'Tally Purchase History';
+      titleWrap.append(coName);
+      const pill=document.createElement('span');
+      const isSaved=data.data_source==='cached'||data.data_source==='saved';
+      const isPartial=!isSaved&&data.history_complete===false;
+      pill.className='business-stock-pill '+(isSaved?'is-saved':isPartial?'is-partial':'is-live');
+      pill.textContent=isSaved?'Saved / Cached':isPartial?'Live · Partial':'Live Tally';
+      titleWrap.append(pill);
+      if(data.item_name){
+        const scopeTag=document.createElement('span');
+        scopeTag.className='business-stock-count';
+        scopeTag.textContent='Item: '+data.item_name;
+        titleWrap.append(scopeTag);
+      }else if(data.supplier){
+        const scopeTag=document.createElement('span');
+        scopeTag.className='business-stock-count';
+        scopeTag.textContent='Supplier: '+data.supplier;
+        titleWrap.append(scopeTag);
+      }
+      head.append(titleWrap);
+
+      const meta=document.createElement('div');
+      meta.className='business-history-meta';
+      const rangeStr=fmtRange(data.period);
+      if(rangeStr){
+        const rangeEl=document.createElement('span');
+        rangeEl.className='business-stock-time';
+        rangeEl.textContent=rangeStr+(data.period?.default?' · Default 180d':'');
+        meta.append(rangeEl);
+      }
+      if(data.total_amount){
+        const totalEl=document.createElement('span');
+        totalEl.className='business-history-total';
+        totalEl.textContent='₹'+fmtInr(data.total_amount);
+        meta.append(totalEl);
+      }
+      head.append(meta);
+      card.append(head);
+
+      const affectedNames=[...new Set([...Object.keys(partialMap),...failedList])];
+      if(affectedNames.length){
+        const warn=document.createElement('div');
+        warn.className='business-history-warn';
+        const details=affectedNames.map(s=>{
+          const r=partialMap[s];
+          return `${s}: ${Array.isArray(r)?r.join(', '):'Live timeout/incomplete'}`;
+        }).join(' | ');
+        warn.setAttribute('title',details);
+        warn.textContent=`Discounted/incomplete lines excluded for ${affectedNames.length} supplier(s): ${affectedNames.join(', ')}`;
+        card.append(warn);
+      }
+
+      let searchInput=null;
+      const supplierSections=[];
+      if(summary.length>=6){
+        const searchBar=document.createElement('div');
+        searchBar.className='business-stock-searchbar';
+        searchInput=document.createElement('input');
+        searchInput.type='search';
+        searchInput.className='business-stock-search';
+        searchInput.placeholder=`${summary.length} purchase items mein search karein (supplier ya item)…`;
+        searchInput.setAttribute('aria-label','Purchase history filter karein');
+        searchBar.append(searchInput);
+        card.append(searchBar);
+      }
+
+      const bySupplier=new Map();
+      summary.forEach(item=>{
+        const sup=item.supplier||'Unknown supplier';
+        if(!bySupplier.has(sup))bySupplier.set(sup,[]);
+        bySupplier.get(sup).push(item);
+      });
+
+      const supplierTotals=data.supplier_totals||{};
+      for(const [sup,items] of bySupplier.entries()){
+        const section=document.createElement('section');
+        section.className='business-history-supplier';
+        const supHead=document.createElement('div');
+        supHead.className='business-history-sup-head';
+        const supLeft=document.createElement('div');
+        supLeft.className='business-stock-title-wrap';
+        const supNameEl=document.createElement('strong');
+        supNameEl.className='business-history-sup-name';
+        supNameEl.textContent=sup;
+        supLeft.append(supNameEl);
+        if(partialMap[sup]||failedSet.has(sup)){
+          const pBadge=document.createElement('span');
+          pBadge.className='business-history-badge-partial';
+          const reasonList=partialMap[sup];
+          pBadge.setAttribute('title',Array.isArray(reasonList)?reasonList.join(', '):'Incomplete live read');
+          pBadge.textContent='Partial';
+          supLeft.append(pBadge);
+        }
+        supHead.append(supLeft);
+        const supRight=document.createElement('span');
+        supRight.className='business-history-sup-total';
+        const supAmt=supplierTotals[sup];
+        const countLabel=`${items.length} ${items.length===1?'item':'items'}`;
+        supRight.textContent=supAmt?`₹${fmtInr(supAmt)} · ${countLabel}`:countLabel;
+        supHead.append(supRight);
+        section.append(supHead);
+
+        const wrap=document.createElement('div');
+        wrap.className='business-history-table-wrap';
+        const table=document.createElement('table');
+        table.className='business-stock-table business-history-table';
+        const thead=document.createElement('thead');
+        const htr=document.createElement('tr');
+        [['Item',''],['Qty','is-num'],['Rate','is-num'],['Total','is-num']].forEach(([label,cls])=>{
+          const th=document.createElement('th');if(cls)th.className=cls;th.textContent=label;htr.append(th);
+        });
+        thead.append(htr);table.append(thead);
+        const tbody=document.createElement('tbody');
+        const sectionRows=[];
+        items.forEach(item=>{
+          const tr=document.createElement('tr');
+          const tdItem=document.createElement('td');
+          const itemTitle=document.createElement('div');itemTitle.className='business-history-item-title';itemTitle.textContent=item.item||'';
+          const itemSub=document.createElement('div');itemSub.className='business-history-item-sub';
+          const vCount=Number(item.vouchers||0);
+          const vLabel=`${vCount} ${vCount===1?'bill':'bills'}`;
+          itemSub.textContent=item.voucher_type==='Receipt Note'?`Receipt Note · ${vLabel}`:vLabel;
+          tdItem.append(itemTitle,itemSub);
+
+          const tdQty=document.createElement('td');tdQty.className='is-num';
+          const qBadge=document.createElement('span');qBadge.className='business-stock-qty-badge';
+          qBadge.textContent=item.unit?`${item.quantity} ${item.unit}`:String(item.quantity||'0');
+          tdQty.append(qBadge);
+
+          const tdRate=document.createElement('td');tdRate.className='is-num business-history-rate';
+          const rates=Array.isArray(item.rates)?item.rates:[];
+          tdRate.textContent=rates.length?rates.map(r=>'₹'+fmtInr(r)).join(' / '):'—';
+
+          const tdTotal=document.createElement('td');tdTotal.className='is-num';
+          const amtEl=document.createElement('strong');amtEl.className='business-history-amount';
+          amtEl.textContent='₹'+fmtInr(item.amount||'0');
+          tdTotal.append(amtEl);
+
+          tr.append(tdItem,tdQty,tdRate,tdTotal);
+          tbody.append(tr);
+          sectionRows.push({tr,hay:`${sup} ${item.item||''}`.toLowerCase()});
+        });
+        table.append(tbody);wrap.append(table);section.append(wrap);
+        card.append(section);
+        supplierSections.push({section,rows:sectionRows});
+      }
+
+      if(searchInput){
+        const emptyFilter=document.createElement('p');
+        emptyFilter.className='business-stock-note';
+        emptyFilter.hidden=true;
+        emptyFilter.textContent='Search se match hota koi item ya supplier nahi mila.';
+        card.append(emptyFilter);
+        searchInput.addEventListener('input',()=>{
+          const q=searchInput.value.trim().toLowerCase();
+          let visible=0;
+          supplierSections.forEach(({section,rows})=>{
+            let secVisible=0;
+            rows.forEach(({tr,hay})=>{
+              const show=!q||hay.includes(q);
+              tr.hidden=!show;
+              if(show){secVisible++;visible++;}
+            });
+            section.hidden=secVisible===0;
+          });
+          emptyFilter.hidden=visible>0;
+        });
+      }
+
+      if(records.length){
+        const drawer=document.createElement('details');
+        drawer.className='business-history-bills';
+        const drawerSummary=document.createElement('summary');
+        const totalBills=Number(data.history_count||records.length);
+        drawerSummary.textContent=`Recent bills / voucher lines dekhein (${totalBills})`;
+        drawer.append(drawerSummary);
+
+        const bWrap=document.createElement('div');
+        bWrap.className='business-history-bills-wrap';
+        const bTable=document.createElement('table');
+        bTable.className='business-stock-table business-history-bills-table';
+        const bHead=document.createElement('thead');
+        const bHtr=document.createElement('tr');
+        const showSupCol=!data.supplier;
+        const bCols=[['Date','']];
+        if(showSupCol)bCols.push(['Supplier','']);
+        bCols.push(['Item',''],['Qty × Rate','is-num'],['Amount','is-num'],['Bill Ref','']);
+        bCols.forEach(([label,cls])=>{
+          const th=document.createElement('th');if(cls)th.className=cls;th.textContent=label;bHtr.append(th);
+        });
+        bHead.append(bHtr);bTable.append(bHead);
+        const bBody=document.createElement('tbody');
+        records.forEach(row=>{
+          const tr=document.createElement('tr');
+          const tdDate=document.createElement('td');tdDate.className='business-history-bill-date';tdDate.textContent=fmtDate(row.entry_date);
+          tr.append(tdDate);
+          if(showSupCol){
+            const tdSup=document.createElement('td');tdSup.textContent=row.supplier||'';
+            tr.append(tdSup);
+          }
+          const tdItem=document.createElement('td');tdItem.textContent=row.item||'';
+          const tdQR=document.createElement('td');tdQR.className='is-num';
+          tdQR.textContent=`${row.quantity||''} ${row.unit||''} × ₹${fmtInr(row.rate||'0')}`.trim();
+          const tdAmt=document.createElement('td');tdAmt.className='is-num';
+          const amtStrong=document.createElement('strong');amtStrong.textContent='₹'+fmtInr(row.amount||'0');
+          tdAmt.append(amtStrong);
+          const tdRef=document.createElement('td');
+          if(row.invoice_number){
+            const code=document.createElement('code');code.className='business-history-ref';code.textContent=row.invoice_number;
+            tdRef.append(code);
+          }else{
+            const miss=document.createElement('span');miss.className='business-history-ref-missing';miss.textContent='missing';
+            tdRef.append(miss);
+          }
+          tr.append(tdItem,tdQR,tdAmt,tdRef);
+          bBody.append(tr);
+        });
+        bTable.append(bBody);bWrap.append(bTable);drawer.append(bWrap);
+        if(totalBills>records.length){
+          const moreNote=document.createElement('p');
+          moreNote.className='business-stock-note';
+          moreNote.textContent=`Showing latest ${records.length} of ${totalBills} voucher lines.`;
+          drawer.append(moreNote);
+        }
+        card.append(drawer);
+      }
+
+      const foot=document.createElement('div');
+      foot.className='business-history-foot';
+      const csvBtn=toolButton(foot,'Download CSV',()=>{
+        const safeCsvCell=v=>'"'+String(v??'').replace(/^[=+@\-]/,"'$&").replaceAll('"','""')+'"';
+        const rowsOut=[
+          ['Company',data.company||''],['Period',rangeStr],['Source',pill.textContent],
+          ['Grand Total',data.total_amount||''],[],
+          ['Supplier','Item','Voucher Type','Quantity','Unit','Rates','Amount','Vouchers']
+        ];
+        summary.forEach(s=>rowsOut.push([s.supplier,s.item,s.voucher_type||'Purchase',s.quantity,s.unit,(s.rates||[]).join(' / '),s.amount,s.vouchers]));
+        const csv=rowsOut.map(r=>r.map(safeCsvCell).join(',')).join('\r\n');
+        const url=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));
+        const a=document.createElement('a');a.href=url;a.download=((data.company||'tally').replace(/[^a-z0-9]+/gi,'-'))+'-purchase-history.csv';
+        a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+      });
+      csvBtn.className='business-history-csv-btn';
+      card.append(foot);
+
+      tools.append(card);
+    }
     if(data.purchase_setup)toolButton(tools,'Purchase entry setup',()=>window.openBusinessPurchaseSetup(data.purchase_setup.company));
     else if(data.connect_tally)toolButton(tools,'Connect Tally',connect);
     if(data.proposal){

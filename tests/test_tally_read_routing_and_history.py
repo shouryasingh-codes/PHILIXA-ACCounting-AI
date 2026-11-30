@@ -317,6 +317,13 @@ async def test_original_repro_kaunsa_stock_kis_se_kharida_returns_grouped_purcha
         )
         assert res["status"] == "completed"
         assert res["response_kind"] == "purchase_history"
+        assert res["company"] == "Philixa Test"
+        assert res["total_amount"] == "100350"
+        assert res["supplier_totals"] == {
+            "Philixa GST TEST Supplier Local": "400",
+            "Sharma Traders": "8750",
+            "TimeNet": "91200",
+        }
         assert "Aapke paas kul" not in res["response"]
         assert "Tally live suppliers" not in res["response"]
         assert "Philixa Test" in res["response"]

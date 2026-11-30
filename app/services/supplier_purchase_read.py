@@ -414,6 +414,22 @@ def _summarize_records(records: list[dict]) -> list[dict]:
     return out
 
 
+def _supplier_totals(grouped: list[dict]) -> tuple[str, dict[str, str]]:
+    """Compute exact Decimal grand total and per-supplier subtotals from grouped summary rows."""
+    grand = Decimal(0)
+    by_sup: dict[str, Decimal] = {}
+    for g in grouped:
+        try:
+            amt = Decimal(str(g.get('amount') or '0'))
+        except (InvalidOperation, ValueError):
+            continue
+        sup = (g.get('supplier') or '').strip()
+        grand += amt
+        if sup:
+            by_sup[sup] = by_sup.get(sup, Decimal(0)) + amt
+    return _fmt_money(grand), {k: _fmt_money(v) for k, v in by_sup.items()}
+
+
 def _format_history_response(
     *,
     company_name: str,
@@ -657,6 +673,7 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
                 if fallback:
                     fallback.sort(key=lambda r: (r.get('entry_date', ''), r.get('voucher_id', '')), reverse=True)
                     grouped = _summarize_records(fallback)
+                    total_amount, supplier_totals = _supplier_totals(grouped)
                     resp = _format_history_response(
                         company_name=company.name,
                         supplier_scope=resolved_sup_name,
@@ -676,12 +693,15 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
                         'response': resp,
                         'status': 'completed',
                         'response_kind': 'purchase_history',
+                        'company': company.name,
                         'data_source': 'cached',
                         'history_complete': False,
                         'collected_at': cache_collected_at,
                         'history_records': fallback[:50],
                         'history_summary': grouped,
                         'history_count': len(fallback),
+                        'total_amount': total_amount,
+                        'supplier_totals': supplier_totals,
                         'supplier': resolved_sup_name,
                         'item_name': fallback_item,
                         'period': period_info,
@@ -712,6 +732,7 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
     combined = list(filter_records) + list(extra_actions)
     combined.sort(key=lambda r: (r.get('entry_date', ''), r.get('voucher_id', '')), reverse=True)
     grouped = _summarize_records(combined)
+    total_amount, supplier_totals = _supplier_totals(grouped)
     history_complete = not partial_suppliers and not failed_suppliers and not truncated_note
     resp = _format_history_response(
         company_name=company.name,
@@ -732,12 +753,15 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
         'response': resp,
         'status': 'completed',
         'response_kind': 'purchase_history',
+        'company': company.name,
         'data_source': 'live',
         'history_complete': history_complete,
         'collected_at': collected_latest.isoformat() if collected_latest else sync.now().isoformat(),
         'history_records': combined[:50],
         'history_summary': grouped,
         'history_count': len(combined),
+        'total_amount': total_amount,
+        'supplier_totals': supplier_totals,
         'supplier': supplier_scope,
         'item_name': resolved_item,
         'period': period_info,

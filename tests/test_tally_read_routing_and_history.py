@@ -592,6 +592,8 @@ async def test_item_wise_sales_limitation_and_followup_last_month_flow(monkeypat
     )
     assert disabled_sales["status"] == "needs_input"
     assert disabled_sales["detail_limitation"] == "item_wise_sales_unavailable"
+    assert "Company: Philixa Test" in disabled_sales["response"]
+    assert company.identity not in disabled_sales["response"]
     assert "Item-wise sales breakdown is Tally connector mein available nahi hai" in disabled_sales["response"]
 
     monkeypatch.setenv("PHILIXA_MCP_READ_ENABLED", "1")
@@ -603,6 +605,8 @@ async def test_item_wise_sales_limitation_and_followup_last_month_flow(monkeypat
     )
     assert offline_sales["status"] == "needs_input"
     assert offline_sales["data_source"] == "unavailable"
+    assert "Company: Philixa Test" in offline_sales["response"]
+    assert company.identity not in offline_sales["response"]
     assert offline_sales["detail_limitation"] == "item_wise_sales_unavailable"
 
     # Turn 3 -> Turn 4: Named supplier -> Aur pichhle mahine?
@@ -750,3 +754,81 @@ async def test_offline_stale_partial_ambiguous_zero_and_permission_guards(monkey
     assert zero_res["history_complete"] is True
     assert zero_res["history_count"] == 0
     assert "verified period" in zero_res["response"]
+
+
+@pytest.mark.asyncio
+async def test_all_supplier_per_supplier_timeout_preserves_other_suppliers_and_bounds_recent_lines(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Per-supplier timeout during all-supplier read must keep remaining suppliers, reconcile DB fallback
+    for the timed-out supplier, and bound displayed recent voucher lines to 10 while keeping history_records.
+    """
+    company, _, catalog, els = _build_fixture_company_and_catalog()
+    sharma, timenet = els["Sharma Traders"], els["TimeNet"]
+    cement, monitor = els["Cement"], els["LED Monitor"]
+    today_iso = sync.now().date().isoformat()
+
+    async def fake_company_for(db, principal, company_id):
+        return company
+
+    monkeypatch.setattr(drafts, "company_for", fake_company_for)
+    monkeypatch.setattr(sync, "bound_device", AsyncMock())
+    monkeypatch.setattr(sync, "saved_snapshot", AsyncMock(return_value=SimpleNamespace(collected_at=sync.now(), catalog=serialize_catalog(catalog))))
+
+    sharma_recs = [
+        _make_record(sharma, cement, voucher_id=f"vs-{i}", entry_date=today_iso, qty="2", unit="bags", rate="350", amount="700", invoice_number=f"SH-{i}")
+        for i in range(6)
+    ]
+    timenet_recs = [
+        _make_record(timenet, monitor, voucher_id=f"vt-{i}", entry_date=today_iso, qty="1", unit="Nos", rate="7600", amount="7600", invoice_number=f"TN-{i}")
+        for i in range(6)
+    ]
+
+    async def partial_timeout_op(db_arg, comp, kind, **kw):
+        sup = kw["payload"]["supplier"]
+        if sup == "Philixa GST TEST Supplier Local":
+            raise TimeoutError("slow supplier")
+        recs = sharma_recs if sup == "Sharma Traders" else timenet_recs if sup == "TimeNet" else []
+        binding = {"company": comp.name, "identity": comp.identity, "query": digest_query(kw["payload"])}
+        if "page" in kw:
+            return {**binding, "generation": "d" * 32, "page": 0, "records": recs}
+        return {
+            **binding,
+            "generation": "d" * 32,
+            "complete": True,
+            "collected_at": sync.now().isoformat(),
+            "count": len(recs),
+            "hashes": [hashlib.sha256(json.dumps(recs, sort_keys=True).encode()).hexdigest()] if recs else [],
+        }
+
+    cached_local = {
+        "voucher_id": "vc-local",
+        "entry_date": today_iso,
+        "supplier": "Philixa GST TEST Supplier Local",
+        "item": "Philixa GST TEST Goods18",
+        "quantity": "4",
+        "unit": "bags",
+        "rate": "100",
+        "amount": "400",
+        "invoice_number": "LC-CACHE",
+    }
+    db = _ChatReadDB()
+    # Two scalar queries: extra_actions (include_cache=False -> TallyAction once) + failed_fallback (Cache + Action)
+    db.scalars_override = [
+        _ScalarResult([]),
+        _ScalarResult([SimpleNamespace(query={"supplier": "Philixa GST TEST Supplier Local"}, data={"records": [cached_local]}, collected_at=sync.now() - timedelta(minutes=5))]),
+        _ScalarResult([]),
+    ]
+    monkeypatch.setattr(sync, "operation", partial_timeout_op)
+
+    res = await supplier_purchase_read.read(db, _principal(), company.id, supplier=None)
+    assert res["status"] == "completed"
+    assert res["history_complete"] is False
+    assert res["failed_suppliers"] == ["Philixa GST TEST Supplier Local"]
+    assert res["history_count"] == 13
+    assert len(res["history_records"]) == 13
+    assert "Sharma Traders" in res["response"] and "Cement" in res["response"]
+    assert "TimeNet" in res["response"] and "LED Monitor" in res["response"]
+    assert "Philixa GST TEST Supplier Local" in res["response"] and "Philixa GST TEST Goods18" in res["response"]
+    assert "Pehli 10/13 recent voucher lines dikhayi hain" in res["response"]
+

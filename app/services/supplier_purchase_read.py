@@ -464,6 +464,7 @@ def _format_history_response(
     lines.append("")
 
     if grouped:
+        line_limit = 50 if supplier_scope else 10
         lines.append("Supplier & Item summary:")
         by_sup: dict[str, list[dict]] = {}
         for g in grouped:
@@ -481,20 +482,22 @@ def _format_history_response(
                 )
         lines.append("")
         lines.append("Recent voucher lines:")
-        for row in records[:50]:
+        for row in records[:line_limit]:
             src = row.get('source_label') or ('Receipt Note' if row.get('voucher_type') == 'Receipt Note' else 'Tally Purchase line')
             sup_tag = '' if supplier_scope else f"[{row['supplier']}] "
             lines.append(
                 f"- **{row['entry_date']}:** {sup_tag}{row['item']} — {row['quantity']} {row.get('unit', '')} × ₹{row['rate']} = **₹{row['amount']}** ({src}); bill `{row.get('invoice_number') or 'reference missing'}`"
             )
     elif history_complete:
+        line_limit = 50 if supplier_scope else 10
         item_note = f" (item: {item_scope})" if item_scope else ''
         lines.append(f"Is verified period aur covered stock items mein koi matching Purchase voucher line nahi mili{item_note}.")
     else:
+        line_limit = 50 if supplier_scope else 10
         lines.append("Complete live coverage verify nahi hui (discounted lines ya partial connector response ke karan koi matching line verify nahi ho saki); isliye zero purchases assume nahi kiya gaya.")
 
-    if len(records) > 50:
-        lines.append(f"Pehli 50/{len(records)} lines dikhayi hain; narrower period ya specific supplier/item de sakte hain.")
+    if len(records) > line_limit:
+        lines.append(f"Pehli {line_limit}/{len(records)} recent voucher lines dikhayi hain; poore details ke liye specific supplier ya narrower period de sakte hain.")
     return '\n'.join(lines)
 
 
@@ -526,7 +529,7 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
     collected_latest = None
 
     try:
-        async with asyncio.timeout(30):
+        async with asyncio.timeout(45 if supplier is None else 30):
             snapshot = await sync.saved_snapshot(db, company)
             if snapshot is not None:
                 catalog = deserialize_catalog(snapshot.catalog)
@@ -603,7 +606,8 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
                 # All-suppliers mode: preserve partial coverage per supplier while failing closed on tampering.
                 for party in targets:
                     try:
-                        recs, collected, p_issues = await _fetch_live_supplier_history(db, company, identity, party, items, start, end)
+                        async with asyncio.timeout(8):
+                            recs, collected, p_issues = await _fetch_live_supplier_history(db, company, identity, party, items, start, end)
                         live_protocol_started = True
                         if collected_latest is None or collected > collected_latest:
                             collected_latest = collected
@@ -612,7 +616,7 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
                         all_records.extend(recs)
                     except _LiveEvidenceError:
                         raise
-                    except TallyError:
+                    except (TallyError, TimeoutError):
                         failed_suppliers.append(name(party))
 
             if not live_protocol_started:

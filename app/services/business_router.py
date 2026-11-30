@@ -128,7 +128,7 @@ async def context_for(db,principal,request):
         'foreground_task_id':task.id if task else None,
         'can_continue':bool(task and not draft_unavailable and task.status in ('needs_input','queued','waiting_context','needs_approval')),
         'draft_unavailable':draft_unavailable,
-        'company_id':company_id,'company_identity':company.identity if company else None,
+        'company_id':company_id,'company_name':company.name if company else None,'company_identity':company.identity if company else None,
         'today_date':today_date,'last_read':last_read,
         'draft_id':draft.id if draft else None,'draft_revision':draft.revision if draft else None,
         'draft_lines':[{k:line.get(k) for k in ('item_name','quantity','unit','rate')} for line in (draft.content.get('lines') or [])[:20]] if draft else [],
@@ -231,7 +231,7 @@ async def _dispatch_report_read(db, principal, decision, context):
     else:
         period_str = 'Not specified'
     item_sales_limitation = decision.report == 'get_sales_register' and decision.detail_level == 'item_wise'
-    company_label = (result.get('mcp_report') or {}).get('company') or context.get('company_identity') or 'Selected company'
+    company_label = (result.get('mcp_report') or {}).get('company') or context.get('company_name') or context.get('company_identity') or 'Selected company'
     if capability == 'read_result':
         view = result.get('mcp_report') or {}
         cols = view.get('columns') or []

@@ -290,8 +290,18 @@ def available_tools(state,tools):
     latest=(state.get('observations') or [{}])[-1].get('data',{})
     if latest.get('goods_receipt') or latest.get('purchase_situation'):
         active=list(dict.fromkeys([*active,'receipts']))
+    restrictions=set((state.get('routing_decision') or {}).get('restrictions') or [])
+    if 'no_draft_mutation' in restrictions and 'reads' not in active:
+        active=list(dict.fromkeys([*active,'reads']))
     known=set().union(*groups.values());allowed=set().union(*(groups.get(g,set()) for g in active))
-    return [t for t in tools if t.name not in known or t.name in allowed]
+    permitted=[t for t in tools if t.name not in known or t.name in allowed]
+    if 'no_master_creation' in restrictions:
+        permitted=[t for t in permitted if t.name != 'create_tally_masters']
+    if 'no_posting' in restrictions:
+        permitted=[t for t in permitted if t.name not in ('purchase_preview', 'receipt_preview', 'evaluate_automation')]
+    if 'no_draft_mutation' in restrictions:
+        permitted=[t for t in permitted if t.effect == 'read']
+    return permitted
 
 
 async def run(state: dict, tools: list[Tool], choose, persist, budget, completion=None):
@@ -328,13 +338,6 @@ async def run(state: dict, tools: list[Tool], choose, persist, budget, completio
             break
         permitted=available_tools(state,tools)
         seed=state.get('routing_first_step')
-        from app.services.intent_router import is_bill_entry_intent, is_create_masters_intent
-        latest_msg = (state.get('messages') or [''])[-1]
-        has_entry = state.get('outcome') == 'verified_entry' or any(is_bill_entry_intent(m) for m in state.get('messages', []))
-        if not seed and not state['executions'] and state.get('draft_id') and is_create_masters_intent(latest_msg) and any(t.name=='create_tally_masters' and t.effect=='draft' for t in permitted):
-            seed = {'kind': 'tool', 'tool': 'create_tally_masters', 'arguments': {'draft_id': state['draft_id'], 'create_supplier': True, 'create_items': True}, 'summary': 'Tally me missing masters create kar raha hoon.'}
-        elif not seed and not state['executions'] and state.get('draft_id') and has_entry and state.get('attachment_document_ids') and any(t.name=='purchase_context' and t.effect=='draft' for t in permitted):
-            seed = {'kind': 'tool', 'tool': 'purchase_context', 'arguments': {'draft_id': state['draft_id']}, 'summary': 'Saved bill ki purchase validation check kar rahi hoon.'}
         if seed and not state['executions'] and state['model_rounds']==0:
             decision=Decision.model_validate(seed)
             if decision.tool not in {'create_purchase_draft','apply_user_message','purchase_context','create_tally_masters'} or not any(t.name==decision.tool and t.effect=='draft' for t in permitted):

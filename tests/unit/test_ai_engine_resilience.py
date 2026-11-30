@@ -572,10 +572,41 @@ def test_create_purchase_draft_formats_missing_stock_blocker_without_extra_llm()
     assert "stock items" in result["summary"]
 
 
-def test_is_create_masters_intent_matches_hinglish_add_phrases():
-    for phrase in ("haan add kar do", "add krdo", "stock add krdo", "item bana do"):
-        assert intent_router.is_create_masters_intent(phrase) is True
-    assert intent_router.is_create_masters_intent("add mat karo") is False
+def test_free_form_master_phrases_leave_fast_route_for_semantic_classifier():
+    assert not hasattr(intent_router, "is_create_masters_intent")
+    ctx = {"task_id": "a" * 32, "draft_id": "b" * 32, "can_continue": True, "focused": True}
+    for phrase in (
+        "haan add kar do",
+        "add krdo",
+        "stock add krdo",
+        "item bana do",
+        "add mat karo",
+        "Can you create a supplier in Tally?",
+        "Do not create any supplier or item; just show the current bill",
+    ):
+        assert intent_router.fast_route(phrase, ctx) is None
+
+    decision = intent_router.RouteDecision(
+        intent="master_creation",
+        relation="continue_current",
+        handler="domain_continuation",
+        target_task_id="a" * 32,
+        target_draft_id="b" * 32,
+        master_targets=["supplier", "items"],
+        reason="semantic_master_creation",
+    )
+    step = intent_router.first_step(decision, ctx)
+    assert step is not None and step["tool"] == "create_tally_masters"
+    with pytest.raises(ValueError):
+        intent_router.RouteDecision(
+            intent="master_creation",
+            relation="continue_current",
+            handler="domain_continuation",
+            target_task_id="a" * 32,
+            target_draft_id="b" * 32,
+            restrictions=["no_master_creation"],
+            reason="conflict",
+        )
 
 
 def test_inline_fast_path_skips_arq_enqueue_when_completed_inline(monkeypatch: pytest.MonkeyPatch):

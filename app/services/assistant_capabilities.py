@@ -22,6 +22,7 @@ def conversation_capabilities():
             'No internet search/browsing tool is connected to this assistant.',
             'No direct banking payment, tax-return filing or travel-booking tool.',
             'Sales/payment/bank transaction automation is not a released capability.',
+            'get_sales_register returns monthly overall totals only; item-wise sales breakdown is unavailable in the Tally connector.',
             'Supported reads require permitted company and available connector/data.',
             'Draft creation is not posting; writes need existing approval/policy and native verification.',
             'Document extraction can fail and requires review; do not guarantee accuracy.',

@@ -25,7 +25,7 @@ from app.repositories.meeting_repository import MeetingRepository
 from app.services.reminder_service import ReminderService
 from app.services.rules_engine_service import RulesEngineService
 
-Intent = Literal["supplier_list", "supplier_read", "customer_list", "customer_read", "customer_create", "customer_update", "task_create", "task_list", "task_complete", "reminder_draft", "customer_history", "portfolio_history", "stock_read", "mcp_read", "mcp_write", "purchase_create", "sale_create", "inventory_add", "inventory_change", "stock_count_set", "general"]
+Intent = Literal["supplier_list", "supplier_read", "customer_list", "customer_read", "customer_create", "customer_update", "task_create", "task_list", "task_complete", "reminder_draft", "customer_history", "portfolio_history", "stock_read", "mcp_read", "mcp_write", "purchase_create", "sale_create", "inventory_add", "inventory_change", "stock_count_set", "create_masters", "general"]
 
 
 def today() -> date:
@@ -418,6 +418,8 @@ async def plan_command(request: CommandRequest, principal, db: AsyncSession) -> 
 
 async def execute_command(request: CommandRequest, principal, db: AsyncSession, parsed: ParsedCommand) -> dict:
     repo, tasks = ClientRepository(), CommitmentRepository()
+    if parsed.intent == 'create_masters':
+        raise HTTPException(409, 'Open the saved purchase draft before creating missing masters.')
     if parsed.intent in ('supplier_list', 'supplier_read'):
         from app.services.tally_suppliers import read_suppliers
         return await read_suppliers(db, principal, parsed)

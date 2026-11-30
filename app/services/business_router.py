@@ -44,11 +44,19 @@ async def context_for(db,principal,request):
         conversation=await scoped_conversation(db,principal,request.conversation_id)
         if request.conversation_revision is not None and conversation.revision!=request.conversation_revision:
             raise HTTPException(409,'Chat changed; reload before sending.')
-    latest=None
+    latest=None;last_read=None
     if conversation:
-        latest=await db.scalar(select(BusinessRoute).where(BusinessRoute.organization_id==principal.organization_id,
+        completed_routes=(await db.scalars(select(BusinessRoute).where(BusinessRoute.organization_id==principal.organization_id,
             BusinessRoute.user_id==principal.user_id,BusinessRoute.conversation_id==conversation.id,
-            BusinessRoute.status=='completed').order_by(BusinessRoute.created_at.desc()).limit(1))
+            BusinessRoute.status=='completed').order_by(BusinessRoute.created_at.desc()).limit(5))).all()
+        latest=completed_routes[0] if completed_routes else None
+        for r in completed_routes:
+            lr=(r.context_data or {}).get('last_read')
+            if lr:
+                last_read=lr
+                break
+            if (r.decision or {}).get('handler') in ('agent','domain_continuation','domain_document'):
+                break
     prior=(latest.context_data if latest else {})
     # Authoritative attachment links, never transcript JSON task references.
     from app.models.chat_attachment import ChatBillMessage
@@ -108,6 +116,10 @@ async def context_for(db,principal,request):
     focused=bool(task and (not latest or latest.result.get('task_id')==task.id))
     last_observation=(state.get('observations') or [{}])[-1].get('data',{})
     question=(last_observation.get('purchase_assistant') or {}).get('field')
+    today_date=tasks.now().astimezone(ZoneInfo('Asia/Kolkata')).date().isoformat()
+    # Keep last_read aligned with the effective company_id if company resolved above after loop.
+    if last_read and last_read.get('company_id')!=company_id:
+        last_read=None
     context={'conversation_id':conversation.id if conversation else None,
         'prior_route_id':latest.id if latest else None,
         'conversation_revision':conversation.revision if conversation else None,
@@ -117,6 +129,7 @@ async def context_for(db,principal,request):
         'can_continue':bool(task and not draft_unavailable and task.status in ('needs_input','queued','waiting_context','needs_approval')),
         'draft_unavailable':draft_unavailable,
         'company_id':company_id,'company_identity':company.identity if company else None,
+        'today_date':today_date,'last_read':last_read,
         'draft_id':draft.id if draft else None,'draft_revision':draft.revision if draft else None,
         'draft_lines':[{k:line.get(k) for k in ('item_name','quantity','unit','rate')} for line in (draft.content.get('lines') or [])[:20]] if draft else [],
         'choices':choices[:30],'pending_field':question,'message_count':len(state.get('messages',[])),
@@ -176,6 +189,103 @@ async def assert_fresh(db,principal,request,context,check_task=True):
         if draft.revision!=context['draft_revision']:raise HTTPException(409,'Draft changed during routing; reload.')
 
 
+async def _dispatch_report_read(db, principal, decision, context):
+    from datetime import date as _date
+    from app.services.tally_mcp import CONTRACTS
+    from app.services.tally_mcp_service import read_report
+    from app.services.business_command_service import ParsedCommand
+    schema = CONTRACTS[decision.report]['inputSchema']
+    required = set(schema.get('required', []))
+    props = schema.get('properties', {})
+    dates = {d.field: d.value for d in decision.report_dates}
+    default_period = False
+    today = _date.fromisoformat(context['today_date']) if context.get('today_date') else tasks.now().astimezone(ZoneInfo('Asia/Kolkata')).date()
+    if not dates:
+        if 'from' in required and 'to' in required:
+            dates = {'from_date': today.replace(day=1).isoformat(), 'to_date': today.isoformat()}
+            default_period = True
+        elif 'asOf' in required:
+            dates = {'as_of': today.isoformat()}
+            default_period = True
+    mcp_arguments = {}
+    for src, target in (('from_date', 'from'), ('to_date', 'to'), ('as_of', 'asOf')):
+        if dates.get(src) and target in props:
+            mcp_arguments[target] = _date.fromisoformat(dates[src]).strftime('%d-%m-%Y')
+    result = await read_report(
+        db,
+        principal,
+        ParsedCommand(
+            intent='mcp_read',
+            company_id=context['company_id'],
+            company_scope='named',
+            mcp_tool=decision.report,
+            mcp_arguments=mcp_arguments,
+        ),
+    )
+    capability = result.get('capability')
+    period_info = {**dates, 'default': default_period}
+    if 'from' in mcp_arguments and 'to' in mcp_arguments:
+        period_str = f"{mcp_arguments['from']} to {mcp_arguments['to']}" + (' (default current month-to-date)' if default_period else '')
+    elif 'asOf' in mcp_arguments:
+        period_str = mcp_arguments['asOf'] + (' (default today)' if default_period else '')
+    else:
+        period_str = 'Not specified'
+    item_sales_limitation = decision.report == 'get_sales_register' and decision.detail_level == 'item_wise'
+    company_label = (result.get('mcp_report') or {}).get('company') or context.get('company_identity') or 'Selected company'
+    if capability == 'read_result':
+        view = result.get('mcp_report') or {}
+        cols = view.get('columns') or []
+        rows = view.get('rows') or []
+        lines = []
+        if item_sales_limitation:
+            lines.append('Item-wise sales breakdown is Tally connector mein available nahi hai (`get_sales_register` sirf monthly overall sales totals deta hai; item ke naam aur sold quantity return nahi hote).')
+        lines.append(f"{view.get('title') or decision.report} — Company: {company_label} | Period: {period_str} | Source: Live Tally")
+        if rows and cols:
+            preview_lines = []
+            for row in rows[:20]:
+                parts = [f"{c}: {v}" for c, v in zip(cols, row) if str(v).strip() != '']
+                if parts:
+                    preview_lines.append('- ' + ' | '.join(parts))
+            if preview_lines:
+                lines.append('Verified report totals:')
+                lines.extend(preview_lines)
+            else:
+                lines.append('Selected period mein koi non-zero monthly sales total record nahi mila.')
+        else:
+            lines.append('Selected period mein report mein koi sales record nahi mila.')
+        payload = {
+            **result,
+            'response': '\n'.join(lines),
+            'period': period_info,
+            'data_source': 'live',
+            'status': 'completed',
+            'response_kind': 'domain_read',
+            'can_resume': False,
+        }
+        if item_sales_limitation:
+            payload['detail_limitation'] = 'item_wise_sales_unavailable'
+            payload['supported_granularity'] = 'monthly_overall_totals'
+        return payload
+    lines = []
+    if item_sales_limitation:
+        lines.append('Item-wise sales breakdown is Tally connector mein available nahi hai (`get_sales_register` sirf monthly overall sales totals deta hai; item-wise quantity unavailable hai).')
+    lines.append(f"Company: {company_label} | Period: {period_str}")
+    lines.append(result.get('response', 'Tally report abhi available nahi hai.'))
+    payload = {
+        **result,
+        'response': '\n'.join(lines),
+        'period': period_info,
+        'data_source': 'unavailable' if capability in ('unavailable', 'unverified_result', 'update_required') else 'none',
+        'status': 'needs_input',
+        'response_kind': 'domain_read',
+        'can_resume': False,
+    }
+    if item_sales_limitation:
+        payload['detail_limitation'] = 'item_wise_sales_unavailable'
+        payload['supported_granularity'] = 'monthly_overall_totals'
+    return payload
+
+
 async def dispatch(db,principal,request,row,decision,context):
     from app.services.business_help import reply
     if decision.handler=='direct_reply':
@@ -194,12 +304,14 @@ async def dispatch(db,principal,request,row,decision,context):
         if not context.get('company_id'):
             return clarification('Kis connected company ka data dekhna hai? Company select karein.','company_required')
         if decision.intent=='purchase_history_read':
-            if not decision.party_name:
-                return clarification('Kis supplier se hui purchases dekhni hain? Supplier ka naam batayein.','supplier_required')
             from app.services.supplier_purchase_read import read as history_read
             dates={d.field:d.value for d in decision.report_dates}
-            return await history_read(db,principal,context['company_id'],decision.party_name,
+            result=await history_read(db,principal,context['company_id'],decision.party_name,
+                item_name=decision.item_name,
                 from_date=dates.get('from_date'),to_date=dates.get('to_date') or dates.get('as_of'))
+            return {**result,
+                'status':result.get('status') or ('needs_input' if result.get('needs_clarification') or result.get('unavailable') else 'completed'),
+                'response_kind':result.get('response_kind') or 'domain_read','can_resume':False}
         if decision.intent=='supplier_read':
             from app.services.tally_suppliers import read_suppliers
             from app.services.business_command_service import ParsedCommand
@@ -209,12 +321,11 @@ async def dispatch(db,principal,request,row,decision,context):
             if not decision.party_name:
                 result = {**result, 'tally_choices': []}
             return {**result, 'status': 'completed', 'response_kind': 'domain_read', 'can_resume': False}
+        if decision.intent=='report_read':
+            return await _dispatch_report_read(db, principal, decision, context)
         from app.services.task_agent_tools import registry
-        tool_name='read_stock' if decision.intent=='stock_read' else 'read_report'
-        tool=next(t for t in registry(db,principal,context['company_id'],{}) if t.name==tool_name)
-        arguments={'item_name':decision.item_name or '*'} if tool_name=='read_stock' else {
-            'report':decision.report,**{d.field:d.value for d in decision.report_dates}}
-        arguments=tool.arguments.model_validate(arguments).model_dump()
+        tool=next(t for t in registry(db,principal,context['company_id'],{}) if t.name=='read_stock')
+        arguments=tool.arguments.model_validate({'item_name':decision.item_name or '*'}).model_dump()
         await tool.authorize(arguments)
         await db.commit()
         result=await tool.execute(arguments)
@@ -223,7 +334,7 @@ async def dispatch(db,principal,request,row,decision,context):
             'can_resume':False}
     if decision.handler=='domain_document':
         from app.services.chat_attachments import source_context,referenced_bill_ids
-        state={'attachment_document_ids':context.get('attachment_document_ids',[]),'messages':[request.text]}
+        state={'attachment_document_ids':context.get('attachment_document_ids',[]),'draft_id':context.get('draft_id'),'messages':[request.text]}
         sources=await source_context(db,principal,state,context.get('company_id'))
         current_index={d['id']:(d['revision'],source['extraction_generation']) for source in sources for d in source['drafts']}
         for source in context.get('attachment_index',[]):
@@ -233,10 +344,16 @@ async def dispatch(db,principal,request,row,decision,context):
         choices=[(source,draft) for source in sources for draft in source['drafts']]
         matching=referenced_bill_ids(request.text,choices)
         target=decision.target_draft_id
-        if len(choices)==1 and not matching:matching=[choices[0][1]['id']]
-        if len(matching)!=1 or (target and target!=matching[0]):
-            return {**clarification('Kaunsa bill check karun? Invoice number ya pehla/doosra bill batayein.','document_reference_required'),
-                'bill_choices':[{'filename':source['filename'],'invoice_number':draft.get('content',{}).get('invoice_number')} for source,draft in choices]}
+        if not choices and context.get('draft_id'):
+            if target not in (None,context['draft_id']):
+                return {**clarification('Kaunsa bill check karun? Invoice number ya pehla/doosra bill batayein.','document_reference_required'),
+                    'bill_choices':[]}
+            matching=[context['draft_id']]
+        else:
+            if len(choices)==1 and not matching:matching=[choices[0][1]['id']]
+            if len(matching)!=1 or (target and target!=matching[0]):
+                return {**clarification('Kaunsa bill check karun? Invoice number ya pehla/doosra bill batayein.','document_reference_required'),
+                    'bill_choices':[{'filename':source['filename'],'invoice_number':draft.get('content',{}).get('invoice_number')} for source,draft in choices]}
         from app.services.task_agent_tools import registry
         tool=next(t for t in registry(db,principal,context['company_id'],state) if t.name=='read_bill_fields')
         args=tool.arguments.model_validate({'draft_id':matching[0],'fields':decision.document_fields}).model_dump()
@@ -247,7 +364,9 @@ async def dispatch(db,principal,request,row,decision,context):
     # Compatibility rollout: existing domain agent still owns the business
     # workflow. New grounded seeds stay OFF until the full evaluation gate passes.
     # Social/help/read turns have already returned and cannot create such tasks.
-    seed=first_step(decision,context) if enabled() or decision.intent=='bill_processing' else None
+    routing_decision={'intent':decision.intent,'handler':decision.handler,'relation':decision.relation,
+        'reason':decision.reason,'restrictions':list(decision.restrictions),'master_targets':list(decision.master_targets)}
+    seed=first_step(decision,context) if enabled() or decision.intent in ('bill_processing','master_creation') else None
     if decision.handler=='domain_continuation':
         if request.fields.company_id and request.fields.company_id!=context.get('company_id'):
             raise HTTPException(409,'Correction company mismatch.')
@@ -255,10 +374,11 @@ async def dispatch(db,principal,request,row,decision,context):
         # required; a generic acknowledgement cannot implicitly approve anything.
         return await tasks.resume(db,principal,context['task_id'],tasks.TaskResume(
             expected_revision=context['task_revision'],request_id=row.id,message=request.text,
-            company_id=context.get('company_id'),selection=request.selection,context_refresh=request.context_refresh),routing_seed=seed)
+            company_id=context.get('company_id'),selection=request.selection,context_refresh=request.context_refresh),
+            routing_seed=seed,routing_decision=routing_decision)
     request_create=tasks.TaskCreate(message=request.text,request_id=row.id,company_id=context.get('company_id'),
         outcome='answer' if decision.intent in ('stock_read','report_read','supplier_read','purchase_history_read') else 'verified_entry')
-    return await tasks.create(db,principal,request_create,routing_seed=seed,provider=row.telemetry.get('provider'))
+    return await tasks.create(db,principal,request_create,routing_seed=seed,provider=row.telemetry.get('provider'),routing_decision=routing_decision)
 
 
 async def route(db,principal,request):
@@ -313,6 +433,12 @@ async def route(db,principal,request):
         # Explicit typed UI read is still a read request, never write authority.
         decision=RouteDecision(intent='stock_read',relation='standalone',handler='domain_read',item_name=item,reason='typed_stock_read')
     try:
+        if request.intent=='create_masters' and not request.selection:
+            if not (context.get('can_continue') and context.get('task_id') and context.get('draft_id')):
+                raise HTTPException(409,'Open the saved purchase draft before creating missing masters.')
+            decision=RouteDecision(intent='master_creation',relation='continue_current',handler='domain_continuation',
+                target_task_id=context['task_id'],target_draft_id=context['draft_id'],
+                master_targets=['supplier','items'],reason='typed_create_masters')
         if not decision:
             # No database lock/transaction remains held during provider I/O.
             from app.services.intent_router_model import classify
@@ -329,6 +455,8 @@ async def route(db,principal,request):
                        'classification_ms':round((time.monotonic()-started)*1000)}
         if decision.intent=='existing_read' and request.intent not in LEGACY_READS:
             raise ValueError('Model cannot request a legacy control')
+        if decision.reason=='typed_create_masters' and request.intent!='create_masters':
+            raise ValueError('Model cannot spoof a typed master control')
         if decision.reason=='typed_stock_read' and request.intent=='stock_read':
             validate_evidence(decision.model_copy(update={'item_name':'*'}),request.text,context)
         else:validate_evidence(decision,request.text,context)
@@ -340,7 +468,24 @@ async def route(db,principal,request):
         await assert_fresh(db,principal,request,context,decision.handler=='domain_continuation')
         await db.commit()
         result=await dispatch(db,principal,request,row,decision,context)
-        row.context_data={**row.context_data,'foreground_task_id':result.get('task_id') or context.get('task_id')}
+        dates={d.field:d.value for d in decision.report_dates}
+        next_context_data={**row.context_data,'foreground_task_id':result.get('task_id') or context.get('task_id')}
+        if decision.handler=='domain_read' and decision.intent in ('purchase_history_read','report_read','stock_read','supplier_read'):
+            if result.get('status')=='completed' or result.get('detail_limitation'):
+                period=result.get('period') or {}
+                next_context_data['last_read']={
+                    'intent':decision.intent,
+                    'company_id':context.get('company_id'),
+                    'party_name':result.get('supplier') or decision.party_name,
+                    'item_name':result.get('item_name') if 'item_name' in result else decision.item_name,
+                    'report':decision.report,
+                    'detail_level':decision.detail_level,
+                    'from_date':period.get('from_date') or dates.get('from_date'),
+                    'to_date':period.get('to_date') or dates.get('to_date') or dates.get('as_of'),
+                }
+        else:
+            next_context_data.pop('last_read', None)
+        row.context_data=next_context_data
         row.status='completed';row.result={**result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'}
     except HTTPException as exc:
         await db.rollback()
@@ -430,7 +575,10 @@ async def replay(db,principal,row):
     if task_id:await tasks.scoped(db,principal,task_id)
     if row.status in ('completed','failed'):
         if row.result.get('http_status'):raise HTTPException(row.result['http_status'],row.result['detail'])
-        return {**row.result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'}
+        payload={**row.result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'}
+        provider=(row.telemetry or {}).get('provider')
+        if provider:payload['provider']=provider
+        return payload
     # Recover committed task creation by the stable internal route identity.
     task=await db.scalar(select(AgentTask).where(AgentTask.organization_id==principal.organization_id,
         AgentTask.user_id==principal.user_id,AgentTask.request_id==row.id))

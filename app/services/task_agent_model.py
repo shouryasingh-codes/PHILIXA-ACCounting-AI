@@ -37,7 +37,7 @@ def planner_context(state,schemas):
     # Session identifiers, request hashes and execution bookkeeping are not
     # model context. Preserve domain evidence and every tool observation.
     fields=('messages','message_times','outcome','company_id','draft_id','draft_revision',
-        'prefetched_draft','observations','issues','tool_groups','attachment_sources','attachment_document_ids')
+        'prefetched_draft','observations','issues','tool_groups','attachment_sources','attachment_document_ids','routing_decision')
     task={k:state[k] for k in fields if k in state}
     task['messages']=[{'message_index':i,'text':m} for i,m in enumerate(state.get('messages',[]))]
     task['messages']=[m for i,m in enumerate(task['messages']) if not any(n['text']==m['text'] for n in task['messages'][i+1:])]

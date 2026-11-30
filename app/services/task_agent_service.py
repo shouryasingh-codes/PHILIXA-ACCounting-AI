@@ -271,7 +271,7 @@ async def metrics(db,principal,ident):
         'quota_wait_events':quota_events,'time_savings_verified':False}
 
 
-async def create(db, principal, request, *, routing_seed=None, provider=None):
+async def create(db, principal, request, *, routing_seed=None, provider=None, routing_decision=None):
     enabled()
     from app.services.tally_business import admin
     admin(principal)
@@ -283,7 +283,7 @@ async def create(db, principal, request, *, routing_seed=None, provider=None):
             raise HTTPException(422, 'Task and draft company must match.')
     data = request.model_dump(mode='json')
     # A bounded read intent cannot inherit purchase-posting completion rules.
-    if stock_read_question(request.message):
+    if routing_decision is None and stock_read_question(request.message):
         request=request.model_copy(update={'outcome':'answer'})
         data=request.model_dump(mode='json')
     digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
@@ -301,7 +301,7 @@ async def create(db, principal, request, *, routing_seed=None, provider=None):
         organization_id=principal.organization_id, user_id=principal.user_id,
         company_id=company_id, request_id=request.request_id, request_hash=digest,
         revision=0, status='queued', state=dict(messages=[request.message],provider=provider,
-        draft_id=request.draft_id,company_identity=company_identity, outcome=request.outcome, session_id=principal.session_id, executions=[], observations=[], summary='Task queued.',routing_first_step=routing_seed),
+        draft_id=request.draft_id,company_identity=company_identity, outcome=request.outcome, session_id=principal.session_id, executions=[], observations=[], summary='Task queued.',routing_first_step=routing_seed,routing_decision=routing_decision),
         created_at=stamp, updated_at=stamp).on_conflict_do_nothing())
     row = await db.scalar(select(AgentTask).where(AgentTask.organization_id == principal.organization_id,
         AgentTask.user_id == principal.user_id, AgentTask.request_id == request.request_id))
@@ -313,7 +313,7 @@ async def create(db, principal, request, *, routing_seed=None, provider=None):
     return view(row)
 
 
-async def resume(db, principal, ident, request, *, routing_seed=None):
+async def resume(db, principal, ident, request, *, routing_seed=None, routing_decision=None):
     enabled()
     row = await scoped(db, principal, ident, True)
     if row.state.get('draft_id') and request.message.strip().casefold() in ('context status','tally context refresh'):
@@ -335,7 +335,7 @@ async def resume(db, principal, ident, request, *, routing_seed=None):
         state=copy.deepcopy(row.state)
         state.setdefault('resume_requests',{})[request.request_id]=[row.revision,digest]
         state.setdefault('messages',[]).append(request.message)
-        state.update(details_unknown=True,summary='Theek hai, draft saved hai. Jo details pata nahi hain unhe abhi blank rakha hai. Bill ya sahi details milne par yahin se continue karenge; abhi Tally entry nahi hui.',issues=[])
+        state.update(details_unknown=True,routing_decision=routing_decision,summary='Theek hai, draft saved hai. Jo details pata nahi hain unhe abhi blank rakha hai. Bill ya sahi details milne par yahin se continue karenge; abhi Tally entry nahi hui.',issues=[])
         for key in ('selection_refresh','provider_retry_at','auto_resume_until','context_auto_until','wait_reason'):state.pop(key,None)
         db.add(AgentRun(id=secrets.token_hex(16),task_id=row.id,revision=row.revision,state=copy.deepcopy(row.state),created_at=now()))
         row.state=state;row.revision+=1;row.status='needs_input';row.updated_at=now()
@@ -363,6 +363,10 @@ async def resume(db, principal, ident, request, *, routing_seed=None):
     if routing_seed and routing_seed.get('tool')=='purchase_context':
         state['outcome']='draft'
         state['tool_groups']=list(dict.fromkeys([*state.get('tool_groups',[]),'documents','purchase']))
+    elif routing_seed and routing_seed.get('tool')=='create_tally_masters':
+        if state.get('outcome')=='answer':
+            state['outcome']='draft'
+        state['tool_groups']=list(dict.fromkeys([*state.get('tool_groups',[]),'purchase']))
     state.pop('details_unknown',None)
     state.pop('context_auto_until',None)
     if request.company_id and not state.get('company_identity'):
@@ -374,7 +378,7 @@ async def resume(db, principal, ident, request, *, routing_seed=None):
     db.add(AgentRun(id=secrets.token_hex(16), task_id=row.id, revision=row.revision,
         state=copy.deepcopy(row.state), created_at=now()))
     state.update(executions=[], observations=[], model_rounds=0, provider_retries=0,
-        summary='Task queued.',session_id=principal.session_id,routing_first_step=routing_seed)
+        summary='Task queued.',session_id=principal.session_id,routing_first_step=routing_seed,routing_decision=routing_decision)
     if request.context_refresh:
         if not state.get('draft_id'):raise HTTPException(409,'No saved purchase draft to refresh.')
         state['selection_refresh']=True

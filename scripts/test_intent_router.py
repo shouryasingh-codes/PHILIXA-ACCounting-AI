@@ -81,6 +81,7 @@ class Contracts(unittest.TestCase):
         self.assertEqual(validate_evidence(explicit,'Show purchase report',{}).report,'get_purchase_register')
 
     def test_informal_hinglish_and_typo_bill_processing_with_attached_bill(self):
+        from app.services.intent_router_model import WireRoute,resolve
         context={'task_id':'a'*32,'draft_id':'b'*32,'can_continue':True,'focused':True,
                  'attachment_index':[{'drafts':[{'id':'b'*32,'revision':0}]}]}
         phrases=[
@@ -106,27 +107,23 @@ class Contracts(unittest.TestCase):
             'bill chadhado'
         ]
         for phrase in phrases:
-            dec=fast_route(phrase,context)
-            self.assertIsNotNone(dec,f'Failed to route phrase: {phrase}')
-            self.assertEqual(dec.intent,'bill_processing',f'Wrong intent for: {phrase}')
-            self.assertEqual(dec.relation,'continue_current',f'Wrong relation for: {phrase}')
-            self.assertEqual(dec.handler,'domain_continuation',f'Wrong handler for: {phrase}')
-            self.assertEqual(dec.target_task_id,'a'*32)
-            self.assertEqual(dec.target_draft_id,'b'*32)
-            val=validate_evidence(dec,phrase,context)
-            self.assertEqual(val.target_draft_id,'b'*32)
-            step=first_step(dec,context)
-            self.assertEqual(step['tool'],'purchase_context')
-            self.assertEqual(step['arguments']['draft_id'],'b'*32)
+            self.assertIsNone(fast_route(phrase,context),f'fast_route must defer to semantic classifier: {phrase}')
+        dec=resolve(WireRoute(intent='bill_processing',context_relation='continue_current',document_draft_id='b'*32),context,phrases[0])
+        self.assertEqual(dec.intent,'bill_processing')
+        self.assertEqual(dec.relation,'continue_current')
+        self.assertEqual(dec.handler,'domain_continuation')
+        self.assertEqual(dec.target_task_id,'a'*32)
+        self.assertEqual(dec.target_draft_id,'b'*32)
+        val=validate_evidence(dec,phrases[0],context)
+        self.assertEqual(val.target_draft_id,'b'*32)
+        step=first_step(dec,context)
+        self.assertEqual(step['tool'],'purchase_context')
+        self.assertEqual(step['arguments']['draft_id'],'b'*32)
 
     def test_informal_purchase_without_attached_bill(self):
         context={'can_continue':False}
         for phrase in ('purchase entry karo','tally me entry karo','bill ki entry kar do'):
-            dec=fast_route(phrase,context)
-            self.assertIsNotNone(dec)
-            self.assertEqual(dec.intent,'purchase')
-            self.assertEqual(dec.handler,'agent')
-            self.assertEqual(dec.relation,'standalone')
+            self.assertIsNone(fast_route(phrase,context))
 
     def test_unapproved_batch_posting_never_hits_fast_purchase(self):
         for phrase in (

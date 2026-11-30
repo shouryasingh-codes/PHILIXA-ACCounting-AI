@@ -14,7 +14,7 @@ from app.services.tally_master_codec import (
     build_stock_item_message,
     batch_masters_xml,
 )
-from app.services.intent_router import is_create_masters_intent, fast_route
+from app.services.intent_router import RouteDecision, fast_route, first_step
 from app.services.tally_master_service import create_missing_masters_in_tally
 
 
@@ -79,28 +79,41 @@ class TestTallyMasterCodec(unittest.TestCase):
 
 
 class TestIntentRouterMasterCreation(unittest.TestCase):
-    def test_is_create_masters_intent(self):
-        self.assertTrue(is_create_masters_intent("Tally me Supplier aur Stock Items bana do"))
-        self.assertTrue(is_create_masters_intent("✨ Tally me Supplier aur Stock Items bana do"))
-        self.assertTrue(is_create_masters_intent("Tally me naye stock items bana do"))
-        self.assertTrue(is_create_masters_intent("Tally me bana do"))
-        self.assertTrue(is_create_masters_intent("haan bana do"))
-        self.assertTrue(is_create_masters_intent("bana do"))
-        self.assertTrue(is_create_masters_intent("create kar do"))
-        self.assertTrue(is_create_masters_intent("tally me naye stock create kar do"))
-        self.assertFalse(is_create_masters_intent("nahi mat banao"))
-        self.assertFalse(is_create_masters_intent("Existing item se map karna hai"))
-        self.assertFalse(is_create_masters_intent("stock kitna hai"))
+    def test_free_form_master_phrases_not_fast_routed(self):
+        ctx = {'task_id': 'a'*32, 'can_continue': True, 'draft_id': 'b'*32, 'focused': True}
+        for phrase in (
+            "Tally me Supplier aur Stock Items bana do",
+            "✨ Tally me Supplier aur Stock Items bana do",
+            "Tally me naye stock items bana do",
+            "Tally me bana do",
+            "haan bana do",
+            "bana do",
+            "create kar do",
+            "tally me naye stock create kar do",
+            "nahi mat banao",
+            "Can you create a supplier in Tally?",
+            "Please create the missing supplier in Tally",
+            "Existing item se map karna hai",
+        ):
+            self.assertIsNone(fast_route(phrase, ctx), f"fast_route should defer to semantic classifier: {phrase}")
 
-    def test_fast_route_create_masters(self):
+    def test_semantic_master_creation_first_step_contract(self):
         ctx = {'task_id': 'a'*32, 'can_continue': True, 'draft_id': 'b'*32}
-        decision = fast_route("Tally me Supplier aur Stock Items bana do", ctx)
-        self.assertIsNotNone(decision)
-        self.assertEqual(decision.intent, 'bill_processing')
-        self.assertEqual(decision.handler, 'domain_continuation')
-        self.assertEqual(decision.target_task_id, 'a'*32)
-        self.assertEqual(decision.target_draft_id, 'b'*32)
-        self.assertEqual(decision.reason, 'fast_create_masters')
+        decision = RouteDecision(
+            intent='master_creation',
+            relation='continue_current',
+            handler='domain_continuation',
+            target_task_id='a'*32,
+            target_draft_id='b'*32,
+            master_targets=['supplier', 'items'],
+            reason='semantic_master_creation',
+        )
+        step = first_step(decision, ctx)
+        self.assertIsNotNone(step)
+        self.assertEqual(step['tool'], 'create_tally_masters')
+        self.assertEqual(step['arguments'], {'draft_id': 'b'*32, 'create_supplier': True, 'create_items': True})
+        sup_step = first_step(decision.model_copy(update={'master_targets': ['supplier']}), ctx)
+        self.assertEqual(sup_step['arguments'], {'draft_id': 'b'*32, 'create_supplier': True, 'create_items': False})
 
 
 class TestMasterCreationService(unittest.IsolatedAsyncioTestCase):

@@ -50,23 +50,23 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post.call_args.kwargs['timeout_seconds'],7);self.assertEqual(result.handler,'direct_reply')
 
     async def test_supplier_data_contract_classifies_without_an_extra_call(self):
-        cases=[('What did we buy from Vendor A?', 'Vendor A', 'purchases','purchase_history_read'),
-               ('Vendor B ka ledger balance dikhao', 'Vendor B', 'profile','supplier_read'),
-               ('हमारे सभी सप्लायर दिखाओ', None, 'list','supplier_read'),
-               ('mai kisee maal kharid ta hu or kon se stock kharid ta hu kis se', None, 'list', 'supplier_read'),
-               ('mai kisee maal kharid ta hu or kon se stock kharid ta hu kis se', None, 'purchases', 'supplier_read'),
-               ('हम किस पार्टी से क्या सामान लेते हैं', None, 'list', 'supplier_read'),
-               ('TimeNet se kaunsa maal liya hai?', 'TimeNet', 'purchases', 'purchase_history_read'),
-               ('TimeNet se kaunsa maal liya hai?', 'TimeNet', 'list', 'purchase_history_read')]
-        for message,party,data,expected in cases:
-            with self.subTest(message=message,data=data):
-                wire=model.WireRoute(intent='supplier_query',party_name=party,
+        cases=[('What did we buy from Vendor A?', 'Vendor A', 'purchases', None, 'purchase_history_read'),
+               ('Vendor B ka ledger balance dikhao', 'Vendor B', 'profile', None, 'supplier_read'),
+               ('हमारे सभी सप्लायर दिखाओ', None, 'list', None, 'supplier_read'),
+               ('mai kisee maal kharid ta hu or kon se stock kharid ta hu kis se', None, 'purchases', None, 'purchase_history_read'),
+               ('हम किस पार्टी से क्या सामान लेते हैं', None, 'purchases', None, 'purchase_history_read'),
+               ('Cement hum kis kis se kharidte hain?', None, 'purchases', 'Cement', 'purchase_history_read'),
+               ('TimeNet se kaunsa maal liya hai?', 'TimeNet', 'purchases', None, 'purchase_history_read')]
+        for message,party,data,item,expected in cases:
+            with self.subTest(message=message,data=data,item=item):
+                wire=model.WireRoute(intent='supplier_query',party_name=party,item_name=item,
                     supplier_question={'data':data,'quote':message},context_relation='continue_current')
                 with patch.object(model,'_post_json',return_value=self.response(wire.model_dump())) as post:
                     decision,_=await model.classify(message,{'task_id':'a'*32},'b'*32)
                 self.assertEqual(decision.intent,expected)
                 self.assertEqual(decision.handler,'domain_read')
                 self.assertEqual(decision.party_name,party)
+                self.assertEqual(decision.item_name,item)
                 self.assertIsNone(decision.target_task_id)
                 self.assertFalse(decision.explicit_fields)
                 post.assert_called_once()
@@ -87,10 +87,14 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
                         await model.classify('Vendor se kya kharida?',{},'a'*32)
                 self.assertEqual(error.exception.diagnostic[0]['type'],reason)
                 post.assert_called_once()
-        for party,data in [(None,'purchases'),('Vendor','list')]:
+        for party,data in [(None,'profile'),('Vendor','list')]:
             result=model.resolve(model.WireRoute(intent='supplier_query',party_name=party,
                 supplier_question={'data':data,'quote':'Vendor'}),{})
             self.assertEqual(result.handler,'clarify')
+        all_purchases=model.resolve(model.WireRoute(intent='supplier_query',party_name=None,
+            supplier_question={'data':'purchases','quote':'Vendor'}),{})
+        self.assertEqual(all_purchases.intent,'purchase_history_read')
+        self.assertEqual(all_purchases.handler,'domain_read')
 
     async def test_conversation_reply_comes_from_same_call_and_stays_out_of_domain(self):
         cases=[('tera naam kya hai','Mera naam Philixa hai.'),
@@ -170,6 +174,32 @@ class ModelTests(unittest.IsolatedAsyncioTestCase):
         with patch.object(model,'ready',return_value=False),patch.object(model,'_post_json') as post:
             with self.assertRaises(model.RoutingNotSent):await model.classify('help',{},'a'*32)
         post.assert_not_called()
+
+    async def test_master_creation_and_restrictions_semantic_contract(self):
+        from app.services.intent_router import first_step
+        context={'task_id':'a'*32,'draft_id':'b'*32,'can_continue':True,'attachment_index':[]}
+        wire=model.WireRoute(intent='master_creation',context_relation='continue_current',
+            document_draft_id='b'*32,master_targets=['supplier'])
+        with patch.object(model,'_post_json',return_value=self.response(wire.model_dump())):
+            decision,_=await model.classify('Please create the missing supplier in Tally',context,'c'*32)
+        self.assertEqual(decision.intent,'master_creation')
+        self.assertEqual(decision.handler,'domain_continuation')
+        self.assertEqual(first_step(decision,context)['arguments'],
+                         {'draft_id':'b'*32,'create_supplier':True,'create_items':False})
+
+        negated=model.WireRoute(intent='document_question',context_relation='continue_current',
+            document_draft_id='b'*32,document_fields=['party_name','invoice_total'],
+            restrictions=['no_master_creation'])
+        with patch.object(model,'_post_json',return_value=self.response(negated.model_dump())):
+            neg_dec,_=await model.classify('Do not create any supplier or item; just show the current bill',context,'d'*32)
+        self.assertEqual(neg_dec.handler,'domain_document')
+        self.assertEqual(neg_dec.restrictions,['no_master_creation'])
+
+        conflict=model.WireRoute(intent='master_creation',context_relation='continue_current',
+            restrictions=['no_master_creation'])
+        with patch.object(model,'_post_json',return_value=self.response(conflict.model_dump())):
+            with self.assertRaises(model.RoutingOutputError):
+                await model.classify('Create supplier',context,'e'*32)
 
 
 if __name__=='__main__':unittest.main()

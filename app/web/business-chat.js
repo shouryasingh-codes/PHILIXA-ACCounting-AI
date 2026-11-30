@@ -521,7 +521,7 @@
     const lastAssistant=[...transcript].reverse().find(m=>m.role==='assistant');
     const newTopic=/\b(?:stock\s+(?:kitna|check|report|dikha)|reports?(?:\s|$)|customers?(?:\s|$)|supplier\s+list|new purchase|nayi purchase|purchase\s+(?:kar|ki|entry)|kharid\w*|khareed\w*|bank\s|payment\s|sales?\s)|स्टॉक|रिपोर्ट|खरीद/i.test(text);
     const taskTurn=command.task_id?{data:{task_id:command.task_id,task_revision:command.expected_revision}}:lastAssistant?.data?.task_id?lastAssistant:[...transcript].reverse().find(m=>m.role==='assistant'&&m.data?.task_id);
-    const agentTask=!command.intent&&(intentRouterEnabled?!!(command.selection||command.context_refresh||command.task_inline):(!newTopic||command.selection||command.context_refresh||command.task_inline))&&(lastAssistant?.data?.task_id||command.selection||command.context_refresh||command.task_inline)?taskTurn?.data:null;
+    const agentTask=(!command.intent||command.intent==='create_masters')&&(intentRouterEnabled?!!(command.selection||command.context_refresh||command.task_inline):(!newTopic||command.selection||command.context_refresh||command.task_inline))&&(lastAssistant?.data?.task_id||command.selection||command.context_refresh||command.task_inline)?taskTurn?.data:null;
     const inlineNode=agentTask&&command.task_inline?[...messages.children].reverse().find(n=>n.chatRecord?.data?.task_id===agentTask.task_id):null;
     const pending=command.purchase_reply||(intentRouterEnabled?null:agentTask?null:(!command.intent&&!newTopic?lastAssistant?.data?.purchase_assistant:null));
     voice.cancel(); welcome.hidden = true; busy = true;
@@ -729,7 +729,7 @@
     if(data.task_id&&data.can_resume&&(data.wait_reason||providerBlocked))toolButton(tools,'Resume',()=>submit('Saved task continue karo.',false,{task_id:data.task_id,expected_revision:data.task_revision,task_inline:true}));
     const missingMaster=data.issues?.some(issue=>issue?.kind==='identity'&&(issue.field==='party_name'||String(issue.field||'').endsWith(':item_name')));
     if(data.task_id&&data.status==='needs_input'&&missingMaster&&!data.preview&&!data.purchase_assistant){
-      toolButton(tools,'+ Tally mein master banayein',()=>submit('Haan, Tally me missing stock/supplier master bana do.',false,{task_id:data.task_id,expected_revision:data.task_revision,task_inline:true}));
+      toolButton(tools,'+ Tally mein master banayein',()=>submit('Haan, Tally me missing stock/supplier master bana do.',false,{intent:'create_masters',task_id:data.task_id,expected_revision:data.task_revision,task_inline:true}));
     }
     if(data.task_id&&data.company_choices){
       data.company_choices.forEach(company=>toolButton(tools,company.name,()=>submit(company.name,false,{fields:{company_id:company.id}})));

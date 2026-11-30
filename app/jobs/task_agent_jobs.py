@@ -72,13 +72,27 @@ def quota_wait(state,exc,stamp):
 
 def seed_entry_context(state):
     """Expose purchase tools and seed purchase_context only when an attached document draft needs validation."""
-    from app.services.intent_router import is_bill_entry_intent
-    has_entry = state.get('outcome') == 'verified_entry' or any(is_bill_entry_intent(m) for m in state.get('messages', []))
-    if state.get('draft_id') and has_entry:
+    if not state.get('draft_id') or not state.get('attachment_document_ids'):
+        return
+    routing_decision = state.get('routing_decision')
+    if routing_decision is not None:
+        restrictions = set(routing_decision.get('restrictions') or [])
+        if 'no_draft_mutation' in restrictions or routing_decision.get('intent') not in ('bill_processing', 'purchase'):
+            return
+        has_entry = state.get('outcome') == 'verified_entry' or routing_decision.get('intent') == 'bill_processing'
+        if not has_entry:
+            return
+        if state.get('outcome') != 'draft':
+            state['outcome'] = 'verified_entry'
+    else:
+        from app.services.intent_router import is_bill_entry_intent
+        has_entry = state.get('outcome') == 'verified_entry' or any(is_bill_entry_intent(m) for m in state.get('messages', []))
+        if not has_entry:
+            return
         state['outcome'] = 'verified_entry'
-        state['tool_groups'] = list(dict.fromkeys([*state.get('tool_groups', []), 'documents', 'purchase']))
-        if state.get('attachment_document_ids') and not state.get('routing_first_step') and not state.get('executions'):
-            state['routing_first_step'] = {'kind': 'tool', 'tool': 'purchase_context', 'arguments': {'draft_id': state['draft_id']}, 'summary': 'Saved bill ki purchase validation check kar rahi hoon.'}
+    state['tool_groups'] = list(dict.fromkeys([*state.get('tool_groups', []), 'documents', 'purchase']))
+    if not state.get('routing_first_step') and not state.get('executions'):
+        state['routing_first_step'] = {'kind': 'tool', 'tool': 'purchase_context', 'arguments': {'draft_id': state['draft_id']}, 'summary': 'Saved bill ki purchase validation check kar rahi hoon.'}
 
 
 async def execute_agent_task(ctx, task_id, expected_revision=None):

@@ -294,28 +294,34 @@ def registry(db, principal, company_id, state):
 
     async def bill_fields(args):
         row=await drafts.scoped_draft(db,principal,args['draft_id'])
-        if not row.document_id or row.document_id not in state.get('attachment_document_ids',[]):
+        if row.document_id and row.document_id in state.get('attachment_document_ids',[]):
+            from app.services.bill_document_service import document_for
+            doc=await document_for(db,principal,row.document_id)
+            from app.services.chat_attachments import source_context
+            sources=await source_context(db,principal,state,company_id)
+            choices=[(source,draft) for source in sources for draft in source['drafts']]
+            if len(choices)>1:
+                from app.services.chat_attachments import referenced_bill_ids
+                matching=referenced_bill_ids((state.get('messages') or [''])[-1],choices)
+                if matching!=[row.id]:
+                    return ToolResult(status='needs_input',data={'response':'Kaunsa bill? Filename ya invoice number batayein.',
+                        'bill_choices':[{'filename':source['filename'],'invoice_number':draft.get('content',{}).get('invoice_number')} for source,draft in choices]})
+            header=doc.filename
+            document_id=doc.id
+        elif not state.get('attachment_document_ids') and state.get('draft_id') and row.id==state.get('draft_id') and row.company_id==company_id:
+            header='Current purchase draft'
+            document_id=row.document_id
+        else:
             raise HTTPException(404,'Choose one of the bills attached to this task.')
-        from app.services.bill_document_service import document_for
-        doc=await document_for(db,principal,row.document_id)
-        from app.services.chat_attachments import source_context
-        sources=await source_context(db,principal,state,company_id)
-        choices=[(source,draft) for source in sources for draft in source['drafts']]
-        if len(choices)>1:
-            from app.services.chat_attachments import referenced_bill_ids
-            matching=referenced_bill_ids((state.get('messages') or [''])[-1],choices)
-            if matching!=[row.id]:
-                return ToolResult(status='needs_input',data={'response':'Kaunsa bill? Filename ya invoice number batayein.',
-                    'bill_choices':[{'filename':source['filename'],'invoice_number':draft.get('content',{}).get('invoice_number')} for source,draft in choices]})
         labels={'party_name':'Supplier','invoice_number':'Invoice','entry_date':'Date','invoice_total':'Bill total ₹','lines':'Items','expected_taxes':'Tax amounts'}
         values={key:row.content.get(key) for key in args['fields']}
         import json
-        lines=[doc.filename]
+        lines=[header]
         for key,value in values.items():
             rendered='Unclear; original review karein' if value is None else json.dumps(value,ensure_ascii=False) if isinstance(value,(dict,list)) else str(value)
             lines.append(labels[key]+': '+rendered)
         return ToolResult(status='needs_input',verified=True,data={'draft_id':row.id,'revision':row.revision,
-            'document_id':doc.id,'values':values,'source':'current saved draft; original extraction retained in audit',
+            'document_id':document_id,'values':values,'source':'current saved draft; original extraction retained in audit',
             'response':'\n'.join(lines)+'\nYe bill/draft ka jawab hai; nayi Tally entry post nahi hui.'})
 
     async def documents(args):

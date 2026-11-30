@@ -96,7 +96,13 @@ async def _load_cache_items(db, company_id: str, folded_suppliers: dict[str, str
     return aggregated, seen_suppliers
 
 
-async def _load_live_tally_items(db, company, catalog: dict, missing_suppliers: list[str]) -> dict[tuple[str, str], dict]:
+_ALLOWED_PARTIAL_ISSUES = {'Discounted historical line needs review.'}
+
+
+async def _load_live_tally_items(
+    db, company, catalog: dict, missing_suppliers: list[str], *,
+    partial_suppliers: dict[str, list[str]] | None = None,
+) -> dict[tuple[str, str], dict]:
     """Query live Tally purchase history for uncached suppliers when item coverage is complete."""
     items = catalog.get('items', []) if catalog else []
     if not 1 <= len(items) <= 100 or not missing_suppliers:
@@ -121,7 +127,19 @@ async def _load_live_tally_items(db, company, catalog: dict, missing_suppliers: 
                 })
                 manifest = await sync.operation(db, company, 'purchase_history_read', payload=query)
                 hashes = manifest.get('hashes')
-                if manifest.get('complete') is not True or not isinstance(hashes, list) or not 0 < len(hashes) <= 10:
+                complete_flag = manifest.get('complete')
+                raw_issues = manifest.get('issues')
+                if complete_flag is True:
+                    pass
+                elif (complete_flag is False and isinstance(raw_issues, list) and raw_issues
+                      and set(raw_issues) <= _ALLOWED_PARTIAL_ISSUES):
+                    if partial_suppliers is not None:
+                        partial_suppliers[sup] = list(dict.fromkeys(raw_issues))
+                else:
+                    if partial_suppliers is not None:
+                        partial_suppliers[sup] = ['Incomplete live history']
+                    continue
+                if not isinstance(hashes, list) or len(hashes) > 10:
                     continue
                 for page in range(len(hashes)):
                     reply = await sync.operation(db, company, 'purchase_history_read', payload=query,
@@ -130,6 +148,8 @@ async def _load_live_tally_items(db, company, catalog: dict, missing_suppliers: 
                     if isinstance(entries, list):
                         _accumulate_history_records(aggregated, sup, entries)
         except Exception:
+            if partial_suppliers is not None:
+                partial_suppliers[sup] = ['Live history read unavailable']
             continue
     return aggregated
 
@@ -178,7 +198,7 @@ async def _load_action_items(db, company_id: str, folded_suppliers: dict[str, st
     return aggregated
 
 
-async def supplier_purchased_items(db, company, supplier_names, *, catalog=None, live=False):
+async def supplier_purchased_items(db, company, supplier_names, *, catalog=None, live=False, partial_out=None):
     """Map company-scoped suppliers to verified purchased items without double-counting cache vs actions."""
     if db is None or not supplier_names:
         return {}
@@ -189,7 +209,7 @@ async def supplier_purchased_items(db, company, supplier_names, *, catalog=None,
     if live and catalog:
         uncached = [s for s in supplier_names[:10] if s and s not in covered_suppliers]
         if uncached:
-            live_items = await _load_live_tally_items(db, company, catalog, uncached)
+            live_items = await _load_live_tally_items(db, company, catalog, uncached, partial_suppliers=partial_out)
             for key, bucket in live_items.items():
                 cache_items.setdefault(key, bucket)
     action_items = await _load_action_items(db, company.id, folded_suppliers)
@@ -293,8 +313,9 @@ async def read_suppliers(db, principal, parsed):
                 await sync.bound_device(db, company)
             elif await saved_snapshot(db, company) is None:
                 raise TallyError('Device access changed')
+            partial_by_supplier: dict[str, list[str]] = {}
             purchased_by_supplier = await supplier_purchased_items(
-                db, company, [name(l) for l in matches[:100]], catalog=catalog, live=live)
+                db, company, [name(l) for l in matches[:100]], catalog=catalog, live=live, partial_out=partial_by_supplier)
             source = 'live' if live else 'saved'
             status_text = "Tally live suppliers" if live else _fallback_status_text(fallback_reason)
             lines.append(f"**{company.name}** — {status_text}")
@@ -343,7 +364,14 @@ async def read_suppliers(db, principal, parsed):
                             lines.append(f"  • {name(l)}")
                             if db is not None:
                                 items_summary = purchased_by_supplier.get(name(l))
-                                lines.append(f"    Stock/Items: {', '.join(items_summary)}" if items_summary else "    Stock/Items: Koi verified purchase record nahi mila")
+                                partial_notes = partial_by_supplier.get(name(l))
+                                if items_summary:
+                                    suffix = f" [Partial: {'; '.join(partial_notes)}]" if partial_notes else ''
+                                    lines.append(f"    Stock/Items: {', '.join(items_summary)}{suffix}")
+                                elif partial_notes:
+                                    lines.append(f"    Stock/Items: Partial coverage ({'; '.join(partial_notes)}) — complete purchase history verify nahi hui")
+                                else:
+                                    lines.append("    Stock/Items: Koi verified purchase record nahi mila")
                         if len(matches) > 25:
                             lines.append(f"  ...aur {len(matches) - 25} suppliers")
                 choices.extend(choice(parsed, company, l, multiple_cos) for l in matches[:100])

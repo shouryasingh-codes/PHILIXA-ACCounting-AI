@@ -526,10 +526,18 @@
         const s=String(raw??'').trim().replace(/^₹\s*/,'');
         const m=/^(-?)(\d+)(\.\d+)?$/.exec(s);
         if(!m)return s||'0';
-        const [,sign,intPart,decPart='']=m;
+        const [,sign,intPart,rawDec='']=m;
+        const decPart=rawDec.length===2?rawDec+'0':rawDec;
         if(intPart.length<=3)return `${sign}${intPart}${decPart}`;
         const head=intPart.slice(0,-3).replace(/\B(?=(\d{2})+(?!\d))/g,',');
         return `${sign}${head},${intPart.slice(-3)}${decPart}`;
+      };
+      const toPaise=raw=>{
+        const s=String(raw??'').trim().replace(/^₹\s*|,/g,'');
+        const m=/^(-?)(\d+)(?:\.(\d+))?$/.exec(s);
+        if(!m)return 0n;
+        const val=BigInt(m[2]+(m[3]||'').padEnd(2,'0').slice(0,2));
+        return m[1]?-val:val;
       };
       const fmtDate=iso=>{
         const m=/^(\d{4})-(\d{2})-(\d{2})$/.exec(String(iso||'').trim());
@@ -594,7 +602,8 @@
       if(data.total_amount){
         const totalEl=document.createElement('span');
         totalEl.className='business-history-total';
-        totalEl.textContent='₹'+fmtInr(data.total_amount);
+        totalEl.textContent='₹'+fmtInr(data.total_amount)+(isPartial?'*':'');
+        if(isPartial)totalEl.setAttribute('title','Verified non-discounted total; excluded bills not included');
         meta.append(totalEl);
       }
       head.append(meta);
@@ -609,12 +618,12 @@
           return `${s}: ${Array.isArray(r)?r.join(', '):'Live timeout/incomplete'}`;
         }).join(' | ');
         warn.setAttribute('title',details);
-        warn.textContent=`Discounted/incomplete lines excluded for ${affectedNames.length} supplier(s): ${affectedNames.join(', ')}`;
+        warn.textContent=`Discounted/incomplete lines excluded for ${affectedNames.length} supplier(s) (${affectedNames.join(', ')}). Totals mein excluded bills shamil nahi hain.`;
         card.append(warn);
       }
 
       let searchInput=null;
-      const supplierSections=[];
+      const supplierGroups=[];
       if(summary.length>=6){
         const searchBar=document.createElement('div');
         searchBar.className='business-stock-searchbar';
@@ -635,9 +644,41 @@
       });
 
       const supplierTotals=data.supplier_totals||{};
-      for(const [sup,items] of bySupplier.entries()){
-        const section=document.createElement('section');
-        section.className='business-history-supplier';
+      const sortedSuppliers=[...bySupplier.entries()].sort(([supA,itemsA],[supB,itemsB])=>{
+        const totA=supplierTotals[supA]!==undefined?toPaise(supplierTotals[supA]):itemsA.reduce((acc,r)=>acc+toPaise(r.amount),0n);
+        const totB=supplierTotals[supB]!==undefined?toPaise(supplierTotals[supB]):itemsB.reduce((acc,r)=>acc+toPaise(r.amount),0n);
+        if(totA!==totB)return totB>totA?1:-1;
+        return supA.localeCompare(supB);
+      });
+
+      const wrap=document.createElement('div');
+      wrap.className='business-history-table-wrap';
+      const table=document.createElement('table');
+      table.className='business-stock-table business-history-table';
+      const colgroup=document.createElement('colgroup');
+      ['col-item','col-qty','col-rate','col-total'].forEach(cls=>{
+        const col=document.createElement('col');col.className=cls;colgroup.append(col);
+      });
+      table.append(colgroup);
+      const thead=document.createElement('thead');
+      const htr=document.createElement('tr');
+      [['Item',''],['Qty','is-num'],['Rate','is-num'],['Total','is-num']].forEach(([label,cls])=>{
+        const th=document.createElement('th');if(cls)th.className=cls;th.textContent=label;htr.append(th);
+      });
+      thead.append(htr);table.append(thead);
+      const tbody=document.createElement('tbody');
+
+      for(const [sup,rawItems] of sortedSuppliers){
+        const items=[...rawItems].sort((a,b)=>{
+          const pa=toPaise(a.amount),pb=toPaise(b.amount);
+          if(pa!==pb)return pb>pa?1:-1;
+          return String(a.item||'').localeCompare(String(b.item||''));
+        });
+        const groupTr=document.createElement('tr');
+        groupTr.className='business-history-group-row';
+        const groupTd=document.createElement('td');
+        groupTd.colSpan=4;
+        groupTd.setAttribute('colspan','4');
         const supHead=document.createElement('div');
         supHead.className='business-history-sup-head';
         const supLeft=document.createElement('div');
@@ -661,19 +702,10 @@
         const countLabel=`${items.length} ${items.length===1?'item':'items'}`;
         supRight.textContent=supAmt?`₹${fmtInr(supAmt)} · ${countLabel}`:countLabel;
         supHead.append(supRight);
-        section.append(supHead);
+        groupTd.append(supHead);
+        groupTr.append(groupTd);
+        tbody.append(groupTr);
 
-        const wrap=document.createElement('div');
-        wrap.className='business-history-table-wrap';
-        const table=document.createElement('table');
-        table.className='business-stock-table business-history-table';
-        const thead=document.createElement('thead');
-        const htr=document.createElement('tr');
-        [['Item',''],['Qty','is-num'],['Rate','is-num'],['Total','is-num']].forEach(([label,cls])=>{
-          const th=document.createElement('th');if(cls)th.className=cls;th.textContent=label;htr.append(th);
-        });
-        thead.append(htr);table.append(thead);
-        const tbody=document.createElement('tbody');
         const sectionRows=[];
         items.forEach(item=>{
           const tr=document.createElement('tr');
@@ -703,10 +735,9 @@
           tbody.append(tr);
           sectionRows.push({tr,hay:`${sup} ${item.item||''}`.toLowerCase()});
         });
-        table.append(tbody);wrap.append(table);section.append(wrap);
-        card.append(section);
-        supplierSections.push({section,rows:sectionRows});
+        supplierGroups.push({groupTr,rows:sectionRows});
       }
+      table.append(tbody);wrap.append(table);card.append(wrap);
 
       if(searchInput){
         const emptyFilter=document.createElement('p');
@@ -717,14 +748,14 @@
         searchInput.addEventListener('input',()=>{
           const q=searchInput.value.trim().toLowerCase();
           let visible=0;
-          supplierSections.forEach(({section,rows})=>{
+          supplierGroups.forEach(({groupTr,rows})=>{
             let secVisible=0;
             rows.forEach(({tr,hay})=>{
               const show=!q||hay.includes(q);
               tr.hidden=!show;
               if(show){secVisible++;visible++;}
             });
-            section.hidden=secVisible===0;
+            groupTr.hidden=secVisible===0;
           });
           emptyFilter.hidden=visible>0;
         });

@@ -477,11 +477,9 @@
     if (data?.response_kind === 'purchase_history' && Array.isArray(data?.history_summary) && data.history_summary.length) {
       const supCount = new Set(data.history_summary.map(r => r.supplier).filter(Boolean)).size;
       const itemCount = data.history_summary.length;
-      const totalPart = data.total_amount ? `, total **₹${fmtInrCompact(data.total_amount)}**` : '';
-      if (data.supplier) return `**${data.supplier}** se purchases (**${itemCount} ${itemCount === 1 ? 'item' : 'items'}**${totalPart}):`;
-      if (data.item_name) return `**${data.item_name}** purchase history (**${supCount} ${supCount === 1 ? 'supplier' : 'suppliers'}**${totalPart}):`;
-      const co = data.company || 'Tally';
-      return `**${co}** ki purchase history — **${supCount} suppliers**, **${itemCount} items**${totalPart}:`;
+      if (data.supplier) return `**${data.supplier}** se purchase summary (${itemCount} ${itemCount === 1 ? 'item' : 'items'}):`;
+      if (data.item_name) return `**${data.item_name}** ke suppliers (${supCount} ${supCount === 1 ? 'supplier' : 'suppliers'}):`;
+      return `Yeh rahi aapki purchase history (${supCount} suppliers · ${itemCount} items):`;
     }
     if (data?.tasks && typeof text === 'string') return text.split('\n')[0];
     return text;

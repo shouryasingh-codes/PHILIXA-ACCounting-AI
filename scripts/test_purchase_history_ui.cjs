@@ -236,30 +236,44 @@ async function flush() {
   const assistantMsg = msgs.children.at(-1);
   assert(assistantMsg, 'assistant message must be appended');
 
-  // 1. Concise 1-line summary intro replaces raw bullet wall in bubble text
+  // 1. Concise 1-line summary intro avoids repeating card header company/total
   const bubbleText = assistantMsg.querySelector('.business-message-text').textContent;
-  assert.match(bubbleText, /Philixa Test/);
-  assert.match(bubbleText, /4 suppliers/);
-  assert.match(bubbleText, /7 items/);
-  assert.match(bubbleText, /₹3,37,550/);
+  assert.match(bubbleText, /4 suppliers · 7 items/);
+  assert(!bubbleText.includes('3,37,550'), 'grand total lives in card pill, not repeated in intro');
   assert(!bubbleText.includes('RAW FALLBACK BULLETS'), 'concise intro must replace wall of bullets');
 
-  // 2. Card structure & Indian formatting
+  // 2. Single unified table, highest-spend-first order, & Indian formatting
   const card = assistantMsg.querySelector('.business-history-card');
   assert(card, '.business-history-card must render');
+  const tables = card.querySelectorAll('.business-history-table');
+  assert.equal(tables.length, 1, 'must render one unified table for consistent column alignment');
+  assert.equal(tables[0].querySelectorAll('thead').length, 1, 'table header must render only once');
+  const groups = card.querySelectorAll('.business-history-group-row');
+  assert.equal(groups.length, 4);
+  assert.deepEqual(
+    groups.map(g => g.querySelector('.business-history-sup-name').textContent),
+    ['TimeNet', 'Sharma Traders', 'Philixa GST TEST Supplier Local', 'Philixa GST TEST Supplier Interstate'],
+    'suppliers must sort highest spend first',
+  );
+  const itemTitles = tables[0].querySelectorAll('.business-history-item-title').map(el => el.textContent);
+  assert(
+    itemTitles.indexOf('Processor Intel Core i3-10100') < itemTitles.indexOf('18.5" LED Backlit Monitor'),
+    'items inside a supplier must sort highest spend first',
+  );
   const cardText = card.textContent;
   assert(cardText.includes('03 Jun – 30 Nov 2026 · Default 180d'), 'human period range must render');
   assert(cardText.includes('Live · Partial'), 'partial status pill must render');
-  assert(cardText.includes('₹3,37,550'), 'grand total must format in Indian grouping');
+  assert(cardText.includes('₹3,37,550*'), 'partial grand total pill must mark excluded bills with *');
   assert(cardText.includes('₹1,19,400'), '6-digit Indian comma format expected');
   assert(cardText.includes('₹8,750'), '4-digit Indian comma format expected');
-  assert(cardText.includes('₹100 / ₹87.5'), 'decimal rates preserved accurately');
+  assert(cardText.includes('₹100 / ₹87.50'), 'decimal rate must pad to 2 decimal places');
   assert(cardText.includes('Receipt Note · 1 bill'), 'Receipt Note kept distinct');
 
-  // 3. Compact warning banner present without verbose 4-line bullet wall
+  // 3. Compact warning banner explains partial total clearly
   const warn = card.querySelector('.business-history-warn');
   assert(warn, 'partial warning strip must render');
   assert.match(warn.textContent, /2 supplier\(s\)/);
+  assert.match(warn.textContent, /Totals mein excluded bills shamil nahi hain/);
 
   // 4. Recent voucher lines collapsed by default inside <details>
   const drawer = card.querySelector('.business-history-bills');
@@ -273,17 +287,15 @@ async function flush() {
   assert.equal(card.querySelectorAll('script').length, 0, 'XSS script element must never be created');
   assert(cardText.includes('<script>alert(1)</script>'), 'raw text preserved safely as text');
 
-  // 6. Search bar filters supplier sections dynamically
+  // 6. Search bar filters unified table group rows dynamically
   const search = card.querySelector('.business-stock-search');
   assert(search, 'search input expected for >= 6 rows');
-  const sections = card.querySelectorAll('.business-history-supplier');
-  assert.equal(sections.length, 4);
   search.dispatchInput('sharma');
-  assert.equal(sections.filter(s => !s.hidden).length, 1);
+  assert.equal(groups.filter(g => !g.hidden).length, 1);
   search.dispatchInput('nonexistent-item-xyz');
-  assert.equal(sections.filter(s => !s.hidden).length, 0);
+  assert.equal(groups.filter(g => !g.hidden).length, 0);
   search.dispatchInput('');
-  assert.equal(sections.filter(s => !s.hidden).length, 4);
+  assert.equal(groups.filter(g => !g.hidden).length, 4);
 
   // 7. CSV export escapes formula injection cleanly
   const csvBtn = card.querySelector('.business-history-csv-btn');

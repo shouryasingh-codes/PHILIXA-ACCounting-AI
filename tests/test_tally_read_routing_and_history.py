@@ -839,3 +839,71 @@ async def test_all_supplier_per_supplier_timeout_preserves_other_suppliers_and_b
     assert "Philixa GST TEST Supplier Local" in res["response"] and "Philixa GST TEST Goods18" in res["response"]
     assert "Pehli 10/13 recent voucher lines dikhayi hain" in res["response"]
 
+
+@pytest.mark.asyncio
+async def test_all_supplier_read_runs_concurrently_without_concurrent_db_commits(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """All-supplier live scan must execute suppliers concurrently (< sum of sequential sleeps),
+    commit DB at most once before gather, and still fail closed on _LiveEvidenceError tampering.
+    """
+    import asyncio
+    import time
+
+    company, _, catalog, els = _build_fixture_company_and_catalog()
+    sharma, cement = els["Sharma Traders"], els["Cement"]
+    today_iso = sync.now().date().isoformat()
+
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
+    monkeypatch.setattr(sync, "bound_device", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        sync,
+        "saved_snapshot",
+        AsyncMock(return_value=SimpleNamespace(collected_at=sync.now(), catalog=serialize_catalog(catalog))),
+    )
+
+    sharma_rec = _make_record(
+        sharma, cement, voucher_id="vp-1", entry_date=today_iso, qty="5", unit="bags", rate="350", amount="1750", invoice_number="SH-P"
+    )
+
+    async def slow_parallel_op(db_arg, comp, kind, **kw):
+        await asyncio.sleep(0.15)
+        sup = kw["payload"]["supplier"]
+        recs = [sharma_rec] if sup == "Sharma Traders" else []
+        binding = {"company": comp.name, "identity": comp.identity, "query": digest_query(kw["payload"])}
+        if "page" in kw:
+            return {**binding, "generation": "9" * 32, "page": 0, "records": recs}
+        return {
+            **binding,
+            "generation": "9" * 32,
+            "complete": True,
+            "collected_at": sync.now().isoformat(),
+            "count": len(recs),
+            "hashes": [hashlib.sha256(json.dumps(recs, sort_keys=True).encode()).hexdigest()] if recs else [],
+        }
+
+    db = _ChatReadDB()
+    monkeypatch.setattr(sync, "operation", slow_parallel_op)
+    started = time.monotonic()
+    res = await supplier_purchase_read.read(db, _principal(), company.id, supplier=None)
+    elapsed = time.monotonic() - started
+    assert res["status"] == "completed"
+    assert res["history_complete"] is True
+    assert res["total_amount"] == "1750"
+    assert db.commits == 1
+    assert elapsed < 0.45, f"expected parallel scan (<0.45s), got {elapsed:.2f}s"
+
+    # Tampered evidence on one supplier must still fail closed rather than partial success
+    async def tampered_op(db_arg, comp, kind, **kw):
+        sup = kw["payload"]["supplier"]
+        binding = {"company": comp.name, "identity": comp.identity, "query": digest_query(kw["payload"])}
+        if sup == "TimeNet":
+            return {**binding, "generation": "bad-gen", "complete": True, "collected_at": sync.now().isoformat(), "count": 0, "hashes": []}
+        return {**binding, "generation": "9" * 32, "complete": True, "collected_at": sync.now().isoformat(), "count": 0, "hashes": []}
+
+    monkeypatch.setattr(sync, "operation", tampered_op)
+    tampered_res = await supplier_purchase_read.read(_ChatReadDB(), _principal(), company.id, supplier=None)
+    assert tampered_res["data_source"] == "unavailable"
+    assert tampered_res["history_complete"] is False
+
+

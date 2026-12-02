@@ -297,7 +297,10 @@ def _resolve_item_filter(catalog: dict, item_name: str | None) -> tuple[str | No
     return None, [], f"'{item_name}' stock item Tally masters mein nahi mila."
 
 
-async def _fetch_live_supplier_history(db, company, identity: str, party, items: list, start, end) -> tuple[list[dict], datetime, list[str]]:
+async def _fetch_live_supplier_history(
+    db, company, identity: str, party, items: list, start, end, *,
+    prebound_device=None, skip_commit: bool = False,
+) -> tuple[list[dict], datetime, list[str]]:
     """Fetch verified native history for one supplier; return (records, collected_at, partial_issues)."""
     query = validate_query({
         'supplier': name(party),
@@ -306,8 +309,12 @@ async def _fetch_live_supplier_history(db, company, identity: str, party, items:
         'from_date': start.isoformat(),
         'to_date': end.isoformat(),
     })
-    await db.commit()  # No transaction/row lock held during connector I/O.
-    manifest = await sync.operation(db, company, 'purchase_history_read', payload=query)
+    if not skip_commit:
+        await db.commit()  # No transaction/row lock held during connector I/O.
+    op_kwargs = {'payload': query}
+    if prebound_device is not None:
+        op_kwargs['device'] = prebound_device
+    manifest = await sync.operation(db, company, 'purchase_history_read', **op_kwargs)
     binding = {'company': company.name, 'identity': identity, 'query': digest_query(query)}
     hashes = manifest.get('hashes')
     complete_flag = manifest.get('complete')
@@ -331,10 +338,10 @@ async def _fetch_live_supplier_history(db, company, identity: str, party, items:
     records = []
     size = 0
     for page, expected in enumerate(hashes):
-        reply = await sync.operation(
-            db, company, 'purchase_history_read', payload=query,
-            generation=manifest['generation'], page=page,
-        )
+        page_kwargs = {'payload': query, 'generation': manifest['generation'], 'page': page}
+        if prebound_device is not None:
+            page_kwargs['device'] = prebound_device
+        reply = await sync.operation(db, company, 'purchase_history_read', **page_kwargs)
         entries = reply.get('records')
         encoded = json.dumps(entries, sort_keys=True).encode()
         size += len(encoded)
@@ -619,21 +626,40 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
                     partial_suppliers[name(party)] = p_issues
                 all_records.extend(recs)
             else:
-                # All-suppliers mode: preserve partial coverage per supplier while failing closed on tampering.
-                for party in targets:
-                    try:
-                        async with asyncio.timeout(8):
-                            recs, collected, p_issues = await _fetch_live_supplier_history(db, company, identity, party, items, start, end)
+                # All-suppliers mode: resolve device + release DB transaction once, then scan concurrently.
+                from app.models.tally import TallyDevice
+                dev = await sync.bound_device(db, company)
+                prebound = dev if isinstance(dev, TallyDevice) else None
+                await db.commit()
+                sem = asyncio.Semaphore(4)
+
+                async def _scan_one(party):
+                    async with sem:
+                        try:
+                            async with asyncio.timeout(10):
+                                recs, collected, p_issues = await _fetch_live_supplier_history(
+                                    db, company, identity, party, items, start, end,
+                                    prebound_device=prebound, skip_commit=True,
+                                )
+                            return ('ok', name(party), recs, collected, p_issues)
+                        except _LiveEvidenceError as exc:
+                            return ('tamper', name(party), exc, None, None)
+                        except (TallyError, TimeoutError):
+                            return ('fail', name(party), None, None, None)
+
+                scan_results = await asyncio.gather(*(_scan_one(party) for party in targets))
+                for status_tag, sup_name, payload_or_recs, collected, p_issues in scan_results:
+                    if status_tag == 'tamper':
+                        raise payload_or_recs
+                    if status_tag == 'fail':
+                        failed_suppliers.append(sup_name)
+                    else:
                         live_protocol_started = True
                         if collected_latest is None or collected > collected_latest:
                             collected_latest = collected
                         if p_issues:
-                            partial_suppliers[name(party)] = p_issues
-                        all_records.extend(recs)
-                    except _LiveEvidenceError:
-                        raise
-                    except (TallyError, TimeoutError):
-                        failed_suppliers.append(name(party))
+                            partial_suppliers[sup_name] = p_issues
+                        all_records.extend(payload_or_recs)
 
             if not live_protocol_started:
                 raise TallyError('No live supplier history collected')

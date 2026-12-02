@@ -461,7 +461,13 @@ body { margin: 0; background: #fff; }
 .business-history-total { font-variant-numeric:tabular-nums;font-size:13px;font-weight:700;padding:3px 10px;border-radius:999px;background:#1d563a;color:#ffffff; }
 .business-history-warn { padding:8px 14px;background:#fff8e6;border-bottom:1px solid #f0dfae;color:#7a5100;font-size:12px;line-height:1.45; }
 .business-history-table-wrap { overflow-x:auto; }
-@media(min-width:640px){ .business-history-table { table-layout:fixed; } .business-history-table col.col-qty { width:108px; } .business-history-table col.col-rate { width:136px; } .business-history-table col.col-total { width:114px; } }
+.business-history-table { width:100%;table-layout:fixed; }
+.business-history-table col.col-item { width:42%; }
+.business-history-table col.col-qty { width:19%; }
+.business-history-table col.col-rate { width:20%; }
+.business-history-table col.col-total { width:19%; }
+.business-history-table th, .business-history-table td { padding:9px 10px;box-sizing:border-box; }
+.business-history-table th.is-num, .business-history-table td.is-num { white-space:normal; }
 .business-history-group-row td { padding:0 !important;background:#f4f8f5;border-top:1px solid #dde8e0;border-bottom:1px solid #e6efe9; }
 .business-history-group-row:first-child td { border-top:0; }
 .business-stock-table tbody tr.business-history-group-row:hover { background:#f4f8f5; }

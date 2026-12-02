@@ -42,10 +42,10 @@ async def bound_device(db, company):
         raise TallyError('Helper revoked/unavailable.')
     return device
 
-async def operation(db, company, kind, **params):
+async def operation(db, company, kind, *, device=None, **params):
     from app.services.tally_bridge import request_job
     from app.services.tally_sync_protocol import execute_sync
-    device=await bound_device(db,company)
+    device=device if device is not None else await bound_device(db,company)
     if device:
         return await request_job(device,kind,company=company.name,identity=company.identity,**params)
     params.pop('action_id',None)

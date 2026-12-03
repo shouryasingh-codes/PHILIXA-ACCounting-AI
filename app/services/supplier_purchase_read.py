@@ -20,6 +20,33 @@ from app.services.tally_sync_protocol import deserialize_catalog
 
 _ALLOWED_PARTIAL_ISSUES = {'Discounted historical line needs review.'}
 _MAX_LIVE_SUPPLIERS = 25
+_NON_SUPPLIER_QUESTION_RE = re.compile(
+    r'\b(?:kya|kiya|kaun|kaunsa|kitna|kitne|purchase|kharida|kharidte|kharide|pichhle|pichle|mahine|mahina|din|liya|liye|hua|hue|stock|sabhi|saare)\b',
+    re.I,
+)
+
+
+def _looks_like_question_not_supplier(text: str | None) -> bool:
+    s = (text or '').strip()
+    if not s:
+        return False
+    if '?' in s:
+        return True
+    return len(s.split()) >= 3 and bool(_NON_SUPPLIER_QUESTION_RE.search(s))
+
+
+def _fallback_misplaced_supplier(catalog: dict, supplier: str | None, resolved_item: str | None, sup_msg: str | None):
+    """Recover cleanly when router places an item name or full purchase question in party_name."""
+    if not (supplier is not None and resolved_item is None and sup_msg and sup_msg.endswith('naam ka verified supplier Tally masters mein nahi mila.')):
+        return None
+    matched_item, item_choices, item_msg = _resolve_item_filter(catalog, supplier)
+    if item_choices:
+        return ('clarify', supplier, resolved_item, [], item_choices, item_msg)
+    if matched_item:
+        return ('reclassify', None, matched_item, _catalog_suppliers(catalog), None, None)
+    if _looks_like_question_not_supplier(supplier):
+        return ('reclassify', None, None, _catalog_suppliers(catalog), None, None)
+    return None
 
 
 class _LiveEvidenceError(TallyError):
@@ -552,7 +579,7 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
     collected_latest = None
 
     try:
-        async with asyncio.timeout(65 if supplier is None else 35):
+        async with asyncio.timeout(65 if (supplier is None or _looks_like_question_not_supplier(supplier)) else 45):
             snapshot = await sync.saved_snapshot(db, company)
             if snapshot is not None:
                 catalog = deserialize_catalog(snapshot.catalog)
@@ -561,6 +588,11 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
                 _, pre_sup_choices, pre_sup_msg = _resolve_supplier_targets(catalog, supplier)
                 if pre_sup_choices:
                     return unavailable(pre_sup_msg, tally_choices=pre_sup_choices, needs_clarification=True, period=period_info)
+                pre_fb = _fallback_misplaced_supplier(catalog, supplier, resolved_item, pre_sup_msg)
+                if pre_fb and pre_fb[0] == 'clarify':
+                    return unavailable(pre_fb[5], tally_choices=pre_fb[4], needs_clarification=True, period=period_info)
+                if pre_fb and pre_fb[0] == 'reclassify':
+                    supplier, resolved_item = pre_fb[1], pre_fb[2]
                 if resolved_item:
                     _, pre_item_choices, pre_item_msg = _resolve_item_filter(catalog, resolved_item)
                     if pre_item_choices:
@@ -578,6 +610,11 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
             targets, sup_choices, sup_msg = _resolve_supplier_targets(catalog, supplier)
             if sup_choices:
                 return unavailable(sup_msg, tally_choices=sup_choices, needs_clarification=True, period=period_info)
+            post_fb = _fallback_misplaced_supplier(catalog, supplier, resolved_item, sup_msg)
+            if post_fb and post_fb[0] == 'clarify':
+                return unavailable(post_fb[5], tally_choices=post_fb[4], needs_clarification=True, period=period_info)
+            if post_fb and post_fb[0] == 'reclassify':
+                supplier, resolved_item, targets, sup_msg = post_fb[1], post_fb[2], post_fb[3], None
             if sup_msg:
                 return {
                     'response': f"**{company.name}** — {sup_msg}\nPeriod: {start.isoformat()} se {end.isoformat()}",

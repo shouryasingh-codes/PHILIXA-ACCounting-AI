@@ -1009,3 +1009,81 @@ async def test_classify_accepts_last_read_followup_date_with_prior_supplier_quot
     ]
 
 
+@pytest.mark.asyncio
+async def test_misplaced_item_or_question_in_supplier_param_reclassifies_cleanly(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    company, _, catalog, els = _build_fixture_company_and_catalog()
+    sharma, cement = els["Sharma Traders"], els["Cement"]
+    timenet, monitor = els["TimeNet"], els["LED Monitor"]
+    today_iso = sync.now().date().isoformat()
+    sharma_rec = _make_record(sharma, cement, voucher_id="vc-1", entry_date=today_iso, qty="5", unit="bags", rate="350", amount="1750", invoice_number="SH-10")
+    timenet_rec = _make_record(timenet, monitor, voucher_id="vt-1", entry_date=today_iso, qty="2", unit="Nos", rate="7600", amount="15200", invoice_number="TN-10")
+
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
+    monkeypatch.setattr(sync, "bound_device", AsyncMock(return_value=None))
+    monkeypatch.setattr(sync, "saved_snapshot", AsyncMock(return_value=SimpleNamespace(collected_at=sync.now(), catalog=serialize_catalog(catalog))))
+
+    op_spy = AsyncMock(side_effect=AssertionError("Ambiguous item misplaced in supplier must clarify without voucher scan"))
+    monkeypatch.setattr(sync, "operation", op_spy)
+    ambig = await supplier_purchase_read.read(_ChatReadDB(), _principal(), company.id, supplier="Goods")
+    assert ambig["needs_clarification"] is True
+    assert {c["name"] for c in ambig["tally_choices"]} == {"Philixa GST TEST Goods18", "Philixa GST TEST Goods5"}
+    assert op_spy.await_count == 0
+
+    unknown = await supplier_purchase_read.read(_ChatReadDB(), _principal(), company.id, supplier="XYZ Traders")
+    assert unknown["history_count"] == 0
+    assert "'XYZ Traders' naam ka verified supplier Tally masters mein nahi mila." in unknown["response"]
+    assert op_spy.await_count == 0
+
+    async def live_op(db_arg, comp, kind, **kw):
+        sup = kw["payload"]["supplier"]
+        recs = [sharma_rec] if sup == "Sharma Traders" else [timenet_rec] if sup == "TimeNet" else []
+        binding = {"company": comp.name, "identity": comp.identity, "query": digest_query(kw["payload"])}
+        if "page" in kw:
+            return {**binding, "generation": "1" * 32, "page": 0, "records": recs}
+        return {
+            **binding,
+            "generation": "1" * 32,
+            "complete": True,
+            "collected_at": sync.now().isoformat(),
+            "count": len(recs),
+            "hashes": [hashlib.sha256(json.dumps(recs, sort_keys=True).encode()).hexdigest()] if recs else [],
+        }
+
+    monkeypatch.setattr(sync, "operation", live_op)
+    for item_as_sup in ("Cement", "Cemnt"):
+        item_res = await supplier_purchase_read.read(_ChatReadDB(), _principal(), company.id, supplier=item_as_sup)
+        assert item_res["history_complete"] is True
+        assert item_res["item_name"] == "Cement"
+        assert "Sharma Traders" in item_res["response"]
+        assert "TimeNet" not in item_res["response"]
+
+    q_res = await supplier_purchase_read.read(
+        _ChatReadDB(), _principal(), company.id, supplier="Pichhle 30 din me kya purchase hua?"
+    )
+    assert q_res["history_complete"] is True
+    assert q_res["total_amount"] == "16950"
+    assert "Sharma Traders" in q_res["response"] and "TimeNet" in q_res["response"]
+
+
+def test_resolve_defaults_missing_supplier_question_on_last_read_followup():
+    wire = intent_router_model.WireRoute(
+        intent="supplier_query",
+        party_name="TimeNet",
+        supplier_question=None,
+        report_dates=[
+            intent_router.ReportDate(field="from_date", value="2026-11-01", quote="Aur pichhle mahine?"),
+            intent_router.ReportDate(field="to_date", value="2026-11-30", quote="Aur pichhle mahine?"),
+        ],
+        context_relation="standalone",
+    )
+    ctx = {
+        "today_date": "2026-12-03",
+        "last_read": {"intent": "purchase_history_read", "company_id": COMPANY_ID, "party_name": "TimeNet"},
+    }
+    decision = intent_router_model.resolve(wire, ctx, "Aur pichhle mahine?")
+    assert decision.intent == "purchase_history_read"
+    assert decision.party_name == "TimeNet"
+
+

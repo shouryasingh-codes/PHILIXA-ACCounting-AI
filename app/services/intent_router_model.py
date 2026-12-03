@@ -26,7 +26,7 @@ help/smalltalk/greeting/unsupported NEVER use continue_current (use switch_topic
 task_reply (supplier/mapping answers) or correction (changed facts) -> continue_current only if can_continue; unclear target -> clarification.
 Related reads may use continue_current (server reads independently). task_reply/correction/master_creation=continue_current; ambiguous=unclear; independent=switch_topic if task_id else standalone.
 Explicit request to create missing Tally supplier/items for active draft -> master_creation (continue_current, document_draft_id=draft_id, master_targets); no active draft -> clarification.
-stock_read=on-hand inventory (item_name exact or '*'). supplier_query: directory/list -> data=list, party_name=null; contact/balance -> data=profile, party_name=X; past purchases ("kis se kharida", "kya purchase hua") -> data=purchases, party_name/item_name verbatim (keep partial e.g. "Goods"); quote span.
+stock_read=on-hand inventory (item_name exact or '*'). supplier_query: list -> data=list, party_name=null; profile/balance -> data=profile, party_name=X; purchases ("kya/kaunsa stock kis se kharida", "item kis se kharidte", "kya purchase hua") -> data=purchases, optional party_name (supplier ONLY), optional item_name (stock item e.g. "Cement","Goods"); quote span.
 New purchase -> purchase. report_read: explicit registers/summaries only + detail_level ('item_wise'|'summary'); sales item questions -> get_sales_register + detail_level='item_wise'. Use context.today_date for report_dates (quote + YYYY-MM-DD, history <=180d); follow-up ("aur pichhle mahine?") carries context.last_read; missing/unresolved -> clarification.
 document_question: document_draft_id matches attachment_index or active draft_id; ambiguous -> clarification; document_fields only requested fields.
 explicit_fields only purchase/task_reply/correction, with exact current-message quotes & string values (party_name,invoice_number,entry_date,invoice_total,supplier_gstin,lines.N.item_name/quantity/unit/rate/discount_amount/discount_percent/gst_rate/hsn/taxable_amount). Preserve unmentioned facts/indexes; never invent dates/rate/tax.
@@ -51,9 +51,10 @@ class WireRoute(BaseModel):
     document_fields: RouteDecision.model_fields['document_fields'].annotation = Field(default_factory=list,max_length=6)
     master_targets: RouteDecision.model_fields['master_targets'].annotation = Field(default_factory=list,max_length=2)
     restrictions: RouteDecision.model_fields['restrictions'].annotation = Field(default_factory=list,max_length=3)
-    item_name: str | None = Field(default=None,max_length=200)
+    item_name: str | None = Field(default=None,max_length=200,
+        description='Stock item verbatim (stock_read/purchases); else null.')
     party_name: str | None = Field(default=None,max_length=200,
-        description='Supplier verbatim for supplier_query purchases/profile; else null.')
+        description='Supplier name verbatim ONLY; else null.')
     report: RouteDecision.model_fields['report'].annotation = None
     detail_level: RouteDecision.model_fields['detail_level'].annotation = None
     explicit_fields: list[Mention] = Field(default_factory=list,max_length=100)
@@ -68,7 +69,11 @@ def resolve(wire,context,message=''):
     restrictions=list(dict.fromkeys(wire.restrictions))
     question=wire.supplier_question
     if wire.intent=='supplier_query':
-        if question is None:raise ValueError('Supplier data requirement missing')
+        if question is None:
+            if (context.get('last_read') or {}).get('intent')=='purchase_history_read' and wire.report_dates:
+                question=SupplierQuestion(data='purchases',quote=wire.report_dates[0].quote)
+            else:
+                raise ValueError('Supplier data requirement missing')
         if question.data=='purchases':
             wire=wire.model_copy(update={'intent':'purchase_history_read'})
         elif question.data=='profile':
@@ -146,6 +151,7 @@ def resolve(wire,context,message=''):
     elif wire.intent != 'stock_read':
         dump['item_name'] = None
     if wire.intent != 'report_read':
+        dump['report'] = None
         dump['detail_level'] = None
     target_draft_id=wire.document_draft_id if (handler=='domain_document' or wire.intent in ('bill_processing','master_creation')) else None
     return RouteDecision(**dump,target_draft_id=target_draft_id,master_targets=master_targets,

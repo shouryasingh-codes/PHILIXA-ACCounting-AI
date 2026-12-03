@@ -283,8 +283,15 @@ async def read_suppliers(db, principal, parsed):
         live_complete = None
         fallback_reason = None
         try:
-            async with asyncio.timeout(18):
-                live = await refresh_company(db, company)
+            async with asyncio.timeout(22):
+                try:
+                    live = await refresh_company(db, company)
+                except (TallyError, TimeoutError) as first_exc:
+                    if hasattr(company, 'enabled') and not any(k in str(first_exc).casefold() for k in ('offline', 'closed')):
+                        await asyncio.sleep(0.6)
+                        live = await refresh_company(db, company)
+                    else:
+                        raise
         except (TallyError, TimeoutError) as exc:
             logger.warning("Supplier live refresh failed for company %s: %s", company.name, exc)
             fallback_reason = 'timeout' if isinstance(exc, TimeoutError) else str(exc)

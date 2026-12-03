@@ -844,11 +844,10 @@ async def test_all_supplier_per_supplier_timeout_preserves_other_suppliers_and_b
 async def test_all_supplier_read_runs_concurrently_without_concurrent_db_commits(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """All-supplier live scan must execute suppliers concurrently (< sum of sequential sleeps),
+    """All-supplier live scan must serialize connector jobs cleanly (max_active == 1),
     commit DB at most once before gather, and still fail closed on _LiveEvidenceError tampering.
     """
     import asyncio
-    import time
 
     company, _, catalog, els = _build_fixture_company_and_catalog()
     sharma, cement = els["Sharma Traders"], els["Cement"]
@@ -865,33 +864,39 @@ async def test_all_supplier_read_runs_concurrently_without_concurrent_db_commits
     sharma_rec = _make_record(
         sharma, cement, voucher_id="vp-1", entry_date=today_iso, qty="5", unit="bags", rate="350", amount="1750", invoice_number="SH-P"
     )
+    active = 0
+    max_active = 0
 
-    async def slow_parallel_op(db_arg, comp, kind, **kw):
-        await asyncio.sleep(0.15)
-        sup = kw["payload"]["supplier"]
-        recs = [sharma_rec] if sup == "Sharma Traders" else []
-        binding = {"company": comp.name, "identity": comp.identity, "query": digest_query(kw["payload"])}
-        if "page" in kw:
-            return {**binding, "generation": "9" * 32, "page": 0, "records": recs}
-        return {
-            **binding,
-            "generation": "9" * 32,
-            "complete": True,
-            "collected_at": sync.now().isoformat(),
-            "count": len(recs),
-            "hashes": [hashlib.sha256(json.dumps(recs, sort_keys=True).encode()).hexdigest()] if recs else [],
-        }
+    async def slow_serialized_op(db_arg, comp, kind, **kw):
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        try:
+            await asyncio.sleep(0.05)
+            sup = kw["payload"]["supplier"]
+            recs = [sharma_rec] if sup == "Sharma Traders" else []
+            binding = {"company": comp.name, "identity": comp.identity, "query": digest_query(kw["payload"])}
+            if "page" in kw:
+                return {**binding, "generation": "9" * 32, "page": 0, "records": recs}
+            return {
+                **binding,
+                "generation": "9" * 32,
+                "complete": True,
+                "collected_at": sync.now().isoformat(),
+                "count": len(recs),
+                "hashes": [hashlib.sha256(json.dumps(recs, sort_keys=True).encode()).hexdigest()] if recs else [],
+            }
+        finally:
+            active -= 1
 
     db = _ChatReadDB()
-    monkeypatch.setattr(sync, "operation", slow_parallel_op)
-    started = time.monotonic()
+    monkeypatch.setattr(sync, "operation", slow_serialized_op)
     res = await supplier_purchase_read.read(db, _principal(), company.id, supplier=None)
-    elapsed = time.monotonic() - started
     assert res["status"] == "completed"
     assert res["history_complete"] is True
     assert res["total_amount"] == "1750"
     assert db.commits == 1
-    assert elapsed < 0.45, f"expected parallel scan (<0.45s), got {elapsed:.2f}s"
+    assert max_active == 1, f"expected serialized connector jobs (max_active=1), got {max_active}"
 
     # Tampered evidence on one supplier must still fail closed rather than partial success
     async def tampered_op(db_arg, comp, kind, **kw):
@@ -905,5 +910,102 @@ async def test_all_supplier_read_runs_concurrently_without_concurrent_db_commits
     tampered_res = await supplier_purchase_read.read(_ChatReadDB(), _principal(), company.id, supplier=None)
     assert tampered_res["data_source"] == "unavailable"
     assert tampered_res["history_complete"] is False
+
+
+def test_validate_report_dates_strips_hinglish_followup_connectors():
+    from datetime import date
+
+    dates = intent_router.validate_report_dates(
+        "Aur pichhle mahine?",
+        [
+            intent_router.ReportDate(field="from_date", value="2026-11-01", quote="Aur pichhle mahine?"),
+            intent_router.ReportDate(field="to_date", value="2026-11-30", quote="Aur pichhle mahine?"),
+        ],
+        today=date(2026, 12, 3),
+    )
+    assert dates == {"from_date": "2026-11-01", "to_date": "2026-11-30"}
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_item_clarifies_early_even_when_stale_capture_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    company, _, catalog, _ = _build_fixture_company_and_catalog()
+    stale = SimpleNamespace(collected_at=sync.now() - timedelta(hours=3), catalog=serialize_catalog(catalog))
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
+    monkeypatch.setattr(sync, "saved_snapshot", AsyncMock(return_value=stale))
+    capture_spy = AsyncMock(side_effect=TimeoutError("snapshot timeout"))
+    op_spy = AsyncMock(side_effect=AssertionError("Ambiguous item must clarify before voucher scans"))
+    monkeypatch.setattr(sync, "capture_snapshot", capture_spy)
+    monkeypatch.setattr(sync, "operation", op_spy)
+
+    res = await supplier_purchase_read.read(_ChatReadDB(), _principal(), company.id, item_name="Goods")
+    assert res["needs_clarification"] is True
+    assert {c["name"] for c in res["tally_choices"]} == {"Philixa GST TEST Goods18", "Philixa GST TEST Goods5"}
+    assert capture_spy.await_count == 0
+    assert op_spy.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_classify_accepts_last_read_followup_date_with_prior_supplier_quote(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(intent_router_model, "ready", lambda: True)
+    monkeypatch.setattr(
+        "app.services.ai_engine_manager.get_active_engine",
+        AsyncMock(return_value="groq"),
+    )
+    monkeypatch.setattr(intent_router_model.groq_gateway, "enabled", lambda: True)
+    monkeypatch.setattr(
+        intent_router_model,
+        "get_settings",
+        lambda: SimpleNamespace(
+            ai_api_key="test-key",
+            groq_api_key="",
+            gemini_api_key="",
+            ai_model="llama-3.1-8b-instant",
+            ai_economy_model="openai/gpt-oss-20b",
+        ),
+    )
+    monkeypatch.setattr(
+        intent_router_model,
+        "GroqProvider",
+        lambda s: SimpleNamespace(base_url="https://api.groq.com/openai/v1/chat/completions"),
+    )
+
+    wire_payload = {
+        "intent": "supplier_query",
+        "party_name": "TimeNet",
+        "supplier_question": {"data": "purchases", "quote": "kya liya"},
+        "report_dates": [
+            {"field": "from_date", "value": "2026-11-01", "quote": "Aur pichhle mahine?"},
+            {"field": "to_date", "value": "2026-11-30", "quote": "Aur pichhle mahine?"},
+        ],
+        "context_relation": "standalone",
+    }
+    monkeypatch.setattr(
+        intent_router_model,
+        "_post_json",
+        lambda url, body, headers, **kw: {
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(wire_payload)}}],
+            "usage": {"total_tokens": 50},
+        },
+    )
+    ctx = {
+        "today_date": "2026-12-03",
+        "last_read": {
+            "intent": "purchase_history_read",
+            "company_id": COMPANY_ID,
+            "party_name": "TimeNet",
+            "item_name": None,
+        },
+    }
+    decision, _ = await intent_router_model.classify("Aur pichhle mahine?", ctx, "route-followup-1")
+    assert decision.intent == "purchase_history_read"
+    assert decision.party_name == "TimeNet"
+    assert [(d.field, d.value) for d in decision.report_dates] == [
+        ("from_date", "2026-11-01"),
+        ("to_date", "2026-11-30"),
+    ]
 
 

@@ -26,8 +26,8 @@ help/smalltalk/greeting/unsupported NEVER use continue_current (use switch_topic
 task_reply (supplier/mapping answers) or correction (changed facts) -> continue_current only if can_continue; unclear target -> clarification.
 Related reads may use continue_current (server reads independently). task_reply/correction/master_creation=continue_current; ambiguous=unclear; independent=switch_topic if task_id else standalone.
 Explicit request to create missing Tally supplier/items for active draft -> master_creation (continue_current, document_draft_id=draft_id, master_targets); no active draft -> clarification.
-stock_read=on-hand inventory (item_name exact or '*'). supplier_query: directory/list -> data=list, party_name=null; supplier contact/balance -> data=profile, party_name=X; past purchases ("kya/kaunsa stock kis se kharida", "item kis se kharidte") -> data=purchases, optional party_name/item_name verbatim; quote span.
-New purchase -> purchase. report_read: schema reports + detail_level ('item_wise'|'summary'); for sales item questions use get_sales_register with detail_level='item_wise'. Use context.today_date for report_dates (exact quote + YYYY-MM-DD, history <=180d); follow-up periods ("aur pichhle mahine?") carry context.last_read filters/report; missing last_read or unresolved period -> clarification.
+stock_read=on-hand inventory (item_name exact or '*'). supplier_query: directory/list -> data=list, party_name=null; supplier contact/balance -> data=profile, party_name=X; past purchases ("kya/kaunsa stock kis se kharida", "kya purchase hua", "item kis se kharidte") -> data=purchases, optional party_name/item_name verbatim (keep partial item words like "Goods" in item_name); quote span.
+New purchase -> purchase. report_read: explicit register/summary reports only (purchase/sales register, monthly summary, bills receivable/payable, cash flow, receipts & payments) + detail_level ('item_wise'|'summary'); for sales item questions use get_sales_register with detail_level='item_wise'. Use context.today_date for report_dates (exact quote + YYYY-MM-DD, history <=180d); follow-up periods ("aur pichhle mahine?") carry context.last_read filters/report; missing last_read or unresolved period -> clarification.
 document_question: document_draft_id matches attachment_index or active draft_id; ambiguous -> clarification; document_fields only requested fields.
 explicit_fields only purchase/task_reply/correction, with exact current-message quotes & string values (party_name,invoice_number,entry_date,invoice_total,supplier_gstin,lines.N.item_name/quantity/unit/rate/discount_amount/discount_percent/gst_rate/hsn/taxable_amount). Preserve unmentioned facts/indexes; never invent dates/rate/tax.
 Prepare/post saved bill -> bill_processing (continue_current, document_draft_id), never approval. No bill -> purchase. New upload -> standalone bill_processing.
@@ -284,7 +284,12 @@ async def classify(message,context,route_id):
         if parsed.intent in ('supplier_read','purchase_history_read'):
             raise ValueError('Legacy supplier wire route')
         if parsed.supplier_question and parsed.supplier_question.quote.casefold() not in message.casefold():
-            raise ValueError('Supplier question evidence missing')
+            is_read_date_followup = (
+                (context.get('last_read') or {}).get('intent') in ('purchase_history_read', 'supplier_read')
+                and bool(parsed.report_dates)
+            )
+            if not is_read_date_followup:
+                raise ValueError('Supplier question evidence missing')
         decision=resolve(parsed,context,message)
         validate_evidence(decision,message,context)
     except ValidationError as exc:

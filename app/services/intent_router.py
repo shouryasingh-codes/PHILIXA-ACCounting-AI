@@ -106,6 +106,8 @@ def validate_report_dates(message, report_dates, *, today=None):
         except ValueError:
             raise ValueError('Date evidence mismatch.') from None
         ql = re.sub(r'\s+', ' ', quote.casefold()).strip('.,?! ')
+        ql = re.sub(r'^(?:aur|and|or|for|of|from|since|to|ab|abhi|fir|phir|bhi)\s+', '', ql)
+        ql = re.sub(r'\s+(?:ka|ke|ki|me|mein|mai|tak)$', '', ql)
         matched = False
         if ql in {'aaj', 'today', 'आज'}:
             if val != ref_today:

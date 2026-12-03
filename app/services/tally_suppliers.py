@@ -113,10 +113,18 @@ async def _load_live_tally_items(
         items_payload = [{'name': name(i), 'id': master_identity(i)} for i in items]
     except TallyError:
         return {}
+    from app.models.tally import TallyDevice
+    prebound = None
+    if hasattr(db, 'get') and getattr(company, 'enabled', False):
+        dev = await sync.bound_device(db, company)
+        prebound = dev if isinstance(dev, TallyDevice) else None
+        if prebound is not None and hasattr(db, 'commit'):
+            await db.commit()
+    op_extra = {'device': prebound} if prebound is not None else {}
     aggregated: dict[tuple[str, str], dict] = {}
     for sup in missing_suppliers[:10]:
         try:
-            async with asyncio.timeout(6):
+            async with asyncio.timeout(12):
                 party = exact_master(catalog, 'supplier', sup)
                 query = validate_query({
                     'supplier': name(party),
@@ -125,7 +133,7 @@ async def _load_live_tally_items(
                     'from_date': start.isoformat(),
                     'to_date': today.isoformat(),
                 })
-                manifest = await sync.operation(db, company, 'purchase_history_read', payload=query)
+                manifest = await sync.operation(db, company, 'purchase_history_read', payload=query, **op_extra)
                 hashes = manifest.get('hashes')
                 complete_flag = manifest.get('complete')
                 raw_issues = manifest.get('issues')
@@ -143,7 +151,7 @@ async def _load_live_tally_items(
                     continue
                 for page in range(len(hashes)):
                     reply = await sync.operation(db, company, 'purchase_history_read', payload=query,
-                                                 generation=manifest['generation'], page=page)
+                                                 generation=manifest['generation'], page=page, **op_extra)
                     entries = reply.get('records')
                     if isinstance(entries, list):
                         _accumulate_history_records(aggregated, sup, entries)
@@ -275,7 +283,8 @@ async def read_suppliers(db, principal, parsed):
         live_complete = None
         fallback_reason = None
         try:
-            live = await refresh_company(db, company)
+            async with asyncio.timeout(18):
+                live = await refresh_company(db, company)
         except (TallyError, TimeoutError) as exc:
             logger.warning("Supplier live refresh failed for company %s: %s", company.name, exc)
             fallback_reason = 'timeout' if isinstance(exc, TimeoutError) else str(exc)
@@ -283,7 +292,8 @@ async def read_suppliers(db, principal, parsed):
             # refresh_company returns False without touching Tally when a lock or uncertain
             # write blocks publishing; perform a read-only live capture without updating TallySnapshot.
             try:
-                live_data = await sync.capture_snapshot(db, company)
+                async with asyncio.timeout(18):
+                    live_data = await sync.capture_snapshot(db, company)
                 live_catalog = deserialize_catalog(live_data['catalog'])
                 live_complete = 'groups' in live_data['catalog']
                 live = True

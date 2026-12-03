@@ -304,5 +304,10 @@ async function flush() {
   assert.equal(createdUrls.length, 1);
   assert(createdUrls[0].includes('"\'=CMD(""Cement"")<script>alert(1)</script>"'), 'CSV cell must escape leading =');
 
+  // 8. CSS table min-width:0 overrides global min-width:620px so card never clips on right edge
+  const chatCss = fs.readFileSync(require('path').join(__dirname, '..', 'app', 'web', 'business-chat.css'), 'utf8');
+  assert.match(chatCss, /\.business-stock-table\s*\{[^}]*min-width:\s*0\s*;/);
+  assert.match(chatCss, /\.business-history-table\s*\{[^}]*min-width:\s*0\s*;/);
+
   console.log('PASS: Purchase history UI card renders Indian ₹ grouping, human dates, partial badges, collapsed bills, safe search and CSV export');
 })();

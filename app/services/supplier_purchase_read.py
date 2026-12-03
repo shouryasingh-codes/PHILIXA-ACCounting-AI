@@ -552,18 +552,29 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
     collected_latest = None
 
     try:
-        async with asyncio.timeout(45 if supplier is None else 30):
+        async with asyncio.timeout(65 if supplier is None else 35):
             snapshot = await sync.saved_snapshot(db, company)
             if snapshot is not None:
                 catalog = deserialize_catalog(snapshot.catalog)
+                # Clarify ambiguous supplier/item names immediately from existing catalog
+                # before spending time on live snapshot capture or voucher scans.
+                _, pre_sup_choices, pre_sup_msg = _resolve_supplier_targets(catalog, supplier)
+                if pre_sup_choices:
+                    return unavailable(pre_sup_msg, tally_choices=pre_sup_choices, needs_clarification=True, period=period_info)
+                if resolved_item:
+                    _, pre_item_choices, pre_item_msg = _resolve_item_filter(catalog, resolved_item)
+                    if pre_item_choices:
+                        return unavailable(pre_item_msg, tally_choices=pre_item_choices, needs_clarification=True, period=period_info)
             if snapshot is None or sync.now() - snapshot.collected_at > timedelta(minutes=15):
                 try:
-                    captured = await sync.capture_snapshot(db, company)
+                    async with asyncio.timeout(12):
+                        captured = await sync.capture_snapshot(db, company)
                     catalog = deserialize_catalog(captured['catalog'])
-                except (TallyError, TimeoutError):
+                except (TallyError, TimeoutError) as exc:
                     if snapshot is not None:
                         stale_snapshot_note = f"Note: Saved master snapshot stale hai (collected_at: {snapshot.collected_at.isoformat()})."
-                    raise
+                    if not (snapshot is not None and (isinstance(exc, TimeoutError) or 'timeout' in str(exc).casefold())):
+                        raise
             targets, sup_choices, sup_msg = _resolve_supplier_targets(catalog, supplier)
             if sup_choices:
                 return unavailable(sup_msg, tally_choices=sup_choices, needs_clarification=True, period=period_info)
@@ -631,12 +642,14 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
                 dev = await sync.bound_device(db, company)
                 prebound = dev if isinstance(dev, TallyDevice) else None
                 await db.commit()
-                sem = asyncio.Semaphore(4)
+                # Windows connector holds a single local lock on Tally port 9000; serialize
+                # per-supplier bridge jobs so later suppliers do not starve in the queue.
+                sem = asyncio.Semaphore(1)
 
                 async def _scan_one(party):
                     async with sem:
                         try:
-                            async with asyncio.timeout(10):
+                            async with asyncio.timeout(18):
                                 recs, collected, p_issues = await _fetch_live_supplier_history(
                                     db, company, identity, party, items, start, end,
                                     prebound_device=prebound, skip_commit=True,

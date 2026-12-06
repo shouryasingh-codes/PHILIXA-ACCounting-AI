@@ -255,7 +255,11 @@ async def classify(message,context,route_id):
         try:
             content, data = await _classify_gemini(message, context, timeout_seconds=15)
         except EngineRequestError as exc:
-            groq_ok = (failover_enabled and exc.status in (429, 500, 502, 503, 504)
+            failover_eligible = (
+                exc.status in (429, 500, 502, 503, 504)
+                or exc.code in ('provider_output_incomplete', 'provider_output_invalid', 'provider_transport_unavailable')
+            )
+            groq_ok = (failover_enabled and failover_eligible
                 and bool(getattr(settings, 'ai_api_key', '') or getattr(settings, 'groq_api_key', ''))
                 and groq_gateway.enabled())
             if not groq_ok:

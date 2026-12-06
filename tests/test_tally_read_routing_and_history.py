@@ -1087,3 +1087,155 @@ def test_resolve_defaults_missing_supplier_question_on_last_read_followup():
     assert decision.party_name == "TimeNet"
 
 
+def test_validate_evidence_accepts_close_typos_and_rejects_hallucinations():
+    base_item = intent_router.RouteDecision(
+        intent="purchase_history_read",
+        relation="standalone",
+        handler="domain_read",
+        item_name="Cement",
+        reason="semantic_purchase_history_read",
+    )
+    validated_item = intent_router.validate_evidence(base_item, "Cemnt kis se kharidte hain?", {})
+    assert validated_item.item_name == "Cement"
+
+    base_sup = intent_router.RouteDecision(
+        intent="purchase_history_read",
+        relation="standalone",
+        handler="domain_read",
+        party_name="Sharma Traders",
+        reason="semantic_purchase_history_read",
+    )
+    validated_sup = intent_router.validate_evidence(base_sup, "Sarma Traders se kya kharida?", {})
+    assert validated_sup.party_name == "Sharma Traders"
+
+    hallucinated = base_item.model_copy(update={"item_name": "TimeNet"})
+    with pytest.raises(ValueError, match="Item query lacks message evidence"):
+        intent_router.validate_evidence(hallucinated, "Cement kis se kharida?", {})
+
+    short_bogus = base_item.model_copy(update={"item_name": "AB"})
+    with pytest.raises(ValueError, match="Item query lacks message evidence"):
+        intent_router.validate_evidence(short_bogus, "Cement kis se kharida?", {})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error_code",
+    ["provider_output_incomplete", "provider_output_invalid", "provider_transport_unavailable"],
+)
+async def test_gemini_status_none_output_or_transport_errors_failover_to_groq(
+    monkeypatch: pytest.MonkeyPatch,
+    error_code: str,
+):
+    from app.services.ai_engine_manager import EngineRequestError
+
+    monkeypatch.setenv("PHILIXA_CROSS_PROVIDER_FAILOVER", "1")
+    monkeypatch.setattr(intent_router_model, "ready", lambda: True)
+    monkeypatch.setattr(
+        "app.services.ai_engine_manager.get_active_engine",
+        AsyncMock(return_value="gemini"),
+    )
+    monkeypatch.setattr(intent_router_model.groq_gateway, "enabled", lambda: True)
+    monkeypatch.setattr(
+        intent_router_model,
+        "get_settings",
+        lambda: SimpleNamespace(
+            ai_api_key="test-key",
+            groq_api_key="",
+            gemini_api_key="gem-key",
+            ai_model="llama-3.1-8b-instant",
+            ai_economy_model="openai/gpt-oss-20b",
+        ),
+    )
+    monkeypatch.setattr(
+        intent_router_model,
+        "GroqProvider",
+        lambda s: SimpleNamespace(base_url="https://api.groq.com/openai/v1/chat/completions"),
+    )
+    monkeypatch.setattr(
+        "app.services.ai_engine_manager.call_gemini_json",
+        AsyncMock(side_effect=EngineRequestError(error_code)),
+    )
+    wire_payload = {
+        "intent": "supplier_query",
+        "party_name": None,
+        "item_name": None,
+        "supplier_question": {"data": "purchases", "quote": "Pichhle 30 din me kya purchase hua?"},
+        "report_dates": [
+            {"field": "from_date", "value": "2026-11-06", "quote": "Pichhle 30 din"},
+            {"field": "to_date", "value": "2026-12-06", "quote": "Pichhle 30 din"},
+        ],
+        "context_relation": "standalone",
+    }
+    monkeypatch.setattr(
+        intent_router_model,
+        "_post_json",
+        lambda url, body, headers, **kw: {
+            "choices": [{"finish_reason": "stop", "message": {"content": json.dumps(wire_payload)}}],
+            "usage": {"total_tokens": 60},
+        },
+    )
+
+    decision, usage = await intent_router_model.classify(
+        "Pichhle 30 din me kya purchase hua?",
+        {"today_date": "2026-12-06"},
+        "route-failover-1",
+    )
+    assert decision.intent == "purchase_history_read"
+    assert usage["provider"] == "groq"
+    assert usage["failover_from"] == "gemini"
+
+
+@pytest.mark.asyncio
+async def test_redis_purchase_history_cache_isolation_and_write_invalidation(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    from app.services import tally_purchase_history as tph
+
+    store: dict[str, bytes] = {}
+    ttls: dict[str, int] = {}
+
+    class _FakeRedis:
+        async def get(self, key: str):
+            return store.get(key)
+
+        async def set(self, key: str, value: str, ex: int | None = None):
+            store[key] = value.encode("utf-8")
+            if ex is not None:
+                ttls[key] = ex
+
+        async def incr(self, key: str):
+            cur = int((store.get(key) or b"0").decode("utf-8")) + 1
+            store[key] = str(cur).encode("utf-8")
+            return cur
+
+        async def expire(self, key: str, ttl: int):
+            ttls[key] = ttl
+
+        async def aclose(self):
+            return None
+
+    monkeypatch.setattr("app.core.redis.get_redis_client", AsyncMock(side_effect=lambda: _FakeRedis()))
+    collected = datetime.now(timezone.utc)
+    recs = [{"voucher_id": "v1", "item": "Cement", "quantity": "25", "rate": "350", "amount": "8750"}]
+
+    await tph.write_cached_history(
+        "org-1", "comp-1", "cred-hash-1", "qdig-1", recs, collected, ["Discounted historical line needs review."]
+    )
+    hit = await tph.read_cached_history("org-1", "comp-1", "cred-hash-1", "qdig-1")
+    assert hit is not None
+    cached_recs, cached_ts, cached_issues = hit
+    assert cached_recs == recs
+    assert cached_ts == collected
+    assert cached_issues == ["Discounted historical line needs review."]
+
+    # Strict tenant/company/credential isolation
+    assert await tph.read_cached_history("org-2", "comp-1", "cred-hash-1", "qdig-1") is None
+    assert await tph.read_cached_history("org-1", "comp-2", "cred-hash-1", "qdig-1") is None
+    assert await tph.read_cached_history("org-1", "comp-1", "cred-hash-2", "qdig-1") is None
+
+    # O(1) version invalidation immediately hides stale entry for comp-1
+    await tph.invalidate_history_cache("org-1", "comp-1")
+    assert await tph.read_cached_history("org-1", "comp-1", "cred-hash-1", "qdig-1") is None
+
+
+

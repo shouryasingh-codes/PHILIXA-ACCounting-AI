@@ -85,7 +85,7 @@ def seed_entry_context(state):
         if state.get('outcome') != 'draft':
             state['outcome'] = 'verified_entry'
     else:
-        from app.services.intent_router import is_bill_entry_intent
+        from app.services.chat_attachments import is_bill_entry_intent
         has_entry = state.get('outcome') == 'verified_entry' or any(is_bill_entry_intent(m) for m in state.get('messages', []))
         if not has_entry:
             return

@@ -1,5 +1,6 @@
 """Pure routing contracts/fast paths. No domain execution or permissions here."""
 import calendar
+import difflib
 import re
 from datetime import date, datetime, timedelta
 from typing import Literal
@@ -193,6 +194,34 @@ def validate_report_dates(message, report_dates, *, today=None):
     return dates
 
 
+def _term_in_message(term: str, message: str) -> bool:
+    """Accept exact substring or tight per-word typo match without allowing ungrounded hallucinations."""
+    t_low = term.casefold().strip()
+    m_low = message.casefold()
+    if not t_low:
+        return False
+    if t_low in m_low:
+        return True
+    t_words = re.findall(r'[a-z0-9]+', t_low)
+    m_words = re.findall(r'[a-z0-9]+', m_low)
+    if not t_words or not m_words:
+        return False
+    for tw in t_words:
+        if len(tw) <= 2:
+            if tw not in m_words:
+                return False
+            continue
+        if not any(
+            len(mw) >= 3
+            and tw[0] == mw[0]
+            and abs(len(mw) - len(tw)) <= 2
+            and difflib.SequenceMatcher(None, tw, mw).ratio() >= 0.78
+            for mw in m_words
+        ):
+            return False
+    return True
+
+
 def validate_evidence(decision, message, context):
     if decision.handler=='domain_document' or (decision.intent in ('bill_processing','master_creation') and decision.target_draft_id):
         candidates=[d for source in context.get('attachment_index',[]) for d in source.get('drafts',[])]
@@ -207,12 +236,12 @@ def validate_evidence(decision, message, context):
         raise ValueError('Correction needs current draft')
     last_read = context.get('last_read') or {}
     if decision.item_name and decision.item_name!='*':
-        in_msg = decision.item_name.casefold() in message.casefold()
+        in_msg = _term_in_message(decision.item_name, message)
         in_ctx = (last_read.get('item_name') or '').casefold() == decision.item_name.casefold()
         if not (in_msg or in_ctx):
             raise ValueError('Item query lacks message evidence')
     if decision.party_name:
-        in_msg = decision.party_name.casefold() in message.casefold()
+        in_msg = _term_in_message(decision.party_name, message)
         in_ctx = (last_read.get('party_name') or '').casefold() == decision.party_name.casefold()
         if not (in_msg or in_ctx):
             raise ValueError('Supplier query lacks message evidence')
@@ -223,50 +252,6 @@ def validate_evidence(decision, message, context):
         temporal=re.search(r'\b(?:today|yesterday|month|year|week|between|since|quarter|aaj|kal|mahine|mahina|hafte|hafta|saal|pichhle|pichle|pichhla|pichla|iss?\s+(?:mahin[ae]|haft[ae]|saal|fy)|(?:this|last|current|previous)\s+(?:month|week|year|fy|quarter)|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b|\b(?:last|past|pichhle|pichle)\s+\d{1,3}\s*(?:days?|din)\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|आज|कल|महीन|माह|सप्ताह|हफ्त|साल|दिन|पिछल',message,re.I)
         if temporal and not dates:raise ValueError('Requested report period unresolved')
     return decision
-
-
-def normalize_command(text: str) -> str:
-    """Normalize informal Hinglish, phonetic typos, attached postpositions/particles and repeated characters."""
-    t = text.lower().strip()
-    t = re.sub(r'[\?!.,।/\\_~@#\$%\^&\*\(\)\[\]\{\}]+', ' ', t)
-    t = re.sub(r'(.)\1{2,}', r'\1', t)
-    t = re.sub(r'([^elos\s])\1+', r'\1', t)
-    t = re.sub(r'\b([a-z]{2,})(ki|ka|ke|ko|se|mai|mein|mey|pe|par)\b', r'\1 \2', t)
-    t = re.sub(r'\b(daal|dal|chadha|chada|charha|bana|kar|kr|punch|post|maar|mar)(de|do|krde|krdo|dena|karo|kro)\b', r'\1 \2', t)
-    t = re.sub(r'\b(bil|invoic|invoce)\b', 'bill', t)
-    t = re.sub(r'\b(enery|entri|antri|entree)\b', 'entry', t)
-    t = re.sub(r'\b(taly|talley|talli|tali)\b', 'tally', t)
-    t = re.sub(r'\b(mai|mein|mey)\b', 'me', t)
-    t = re.sub(r'\b(kro|karo)\b', 'kar do', t)
-    t = re.sub(r'\b(krde|karde)\b', 'kar de', t)
-    t = re.sub(r'\b(chada|charha)\b', 'chadha', t)
-    t = re.sub(r'\bdal\b', 'daal', t)
-    t = re.sub(r'\s+', ' ', t).strip()
-    return t
-
-
-def is_bill_entry_intent(message: str) -> bool:
-    """Retained strictly for attachment upload intake in chat_attachments.py; never used in fast_route()."""
-    norm = normalize_command(message)
-    if re.search(r'\b(?:what|kya|kiya|kitna|kitne|kaun|kaunsa|who|batao?|dikhao?|show|check|help|sukriya|thanks?|bye)\b', norm):
-        return False
-    if re.search(r'\b(?:aur|and|or)\b', norm):
-        return False
-    if re.search(r'\bprepare\b', norm):
-        return False
-    if re.search(r'\b(?:bina\s+puch\w*|without\s+ask\w*|saare|sare|sabhi|all\s+pending|pending\s+bills?|auto(?:matic|matically)?|khud\s+(?:hi|se))\b', norm):
-        return False
-    if re.search(r'\d+\s*(?:bags?|pcs?|nos?|kg|ton|box|boxes|rate|\/)', norm) or re.search(r'\brate\s*\d+', norm):
-        return False
-    has_entry_action = bool(re.search(r'\b(?:entry|enter|record|chadha(?:do|de|na)?|daal(?:do|de|na)?|punch(?:ing)?|post(?:ing)?|process(?:ing)?|maar(?:do|de|o)?|mar(?:do|de|o)?)\b', norm))
-    has_make_voucher = bool(re.search(r'\b(?:bana(?:do|de|na|o)?)\b', norm) and re.search(r'\b(?:bill|voucher|entry)\b', norm))
-    if not (has_entry_action or has_make_voucher):
-        return False
-    has_tally = bool(re.search(r'\btally\b', norm))
-    has_bill = bool(re.search(r'\b(?:bill|invoice|voucher|parcha|challan|document|file|pdf)\b', norm))
-    has_ref = bool(re.search(r'\b(?:is|isi|ye|yeh|yo|yahi|same|current|saved|uploaded|attached)\b', norm))
-    has_verb = bool(re.search(r'\b(?:kar|kr|karo|kro|karna|krna|de|do|dena|kariye|kijiye|maar|maaro|mar|maro)\b', norm))
-    return has_tally or has_bill or has_ref or (has_entry_action and has_verb)
 
 
 def fast_route(message,context,*,selection=False,refresh=False):

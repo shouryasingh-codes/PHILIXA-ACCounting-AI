@@ -215,37 +215,41 @@ async def delete_chat(conversation_id: str, principal: CurrentPrincipal, revisio
 async def restore_chat(conversation_id: str, request: conversations.ConversationRevision, principal: CurrentPrincipal, db: AsyncSession = Depends(get_db)):
     return await conversations.restore_conversation(db,principal,conversation_id,request.revision)
 
-@router.post("/command")
-async def command(request: CommandRequest, principal: CurrentPrincipal, db: AsyncSession = Depends(get_db)) -> dict:
-    if request.attachments:
-        from app.services.chat_attachments import accept
-        return await accept(db,principal,request)
+async def _legacy_command_fallback(request: CommandRequest, principal: CurrentPrincipal, db: AsyncSession) -> dict:
+    """Compatibility dispatch used only when the unified frontdoor router is disabled."""
     import os
-    from app.services import business_router
-    if business_router.frontdoor_enabled():
-        if not request.request_id:
-            import secrets
-            request = request.model_copy(update={'request_id': secrets.token_hex(16)})
-        return await business_router.route(db,principal,request)
     from app.services.business_help import help_answer, reply
     answer = help_answer(request.text) if not request.selection and not request.context_refresh else None
     if answer:
         # Standalone help must not resume or mutate the previous accounting task.
         return reply(answer)
     if request.task_id and request.request_id and task_agent.stock_read_question(request.text):
-        previous=await task_agent.scoped(db,principal,request.task_id)
-        return await task_agent.create(db,principal,task_agent.TaskCreate(message=request.text,
-            request_id=request.request_id,company_id=request.fields.company_id or previous.company_id,outcome='answer'))
+        previous = await task_agent.scoped(db, principal, request.task_id)
+        return await task_agent.create(db, principal, task_agent.TaskCreate(message=request.text,
+            request_id=request.request_id, company_id=request.fields.company_id or previous.company_id, outcome='answer'))
     if request.task_id:
         if request.expected_revision is None or not request.request_id:
-            raise HTTPException(422,'Task resume requires revision and request ID.')
+            raise HTTPException(422, 'Task resume requires revision and request ID.')
         return await task_agent.resume(db, principal, request.task_id, task_agent.TaskResume(
-            expected_revision=request.expected_revision,request_id=request.request_id,message=request.text,company_id=request.fields.company_id,selection=request.selection,context_refresh=request.context_refresh))
-    if os.getenv('PHILIXA_TASK_AGENT_ENABLED','0') == '1' and request.request_id:
-        return await task_agent.create(db,principal,task_agent.TaskCreate(message=request.text,
-            request_id=request.request_id,company_id=request.fields.company_id,
-            outcome='answer' if request.intent in ('stock_read','mcp_read','supplier_list','supplier_read','customer_list','customer_read') else 'verified_entry'))
+            expected_revision=request.expected_revision, request_id=request.request_id, message=request.text, company_id=request.fields.company_id, selection=request.selection, context_refresh=request.context_refresh))
+    if os.getenv('PHILIXA_TASK_AGENT_ENABLED', '0') == '1' and request.request_id:
+        return await task_agent.create(db, principal, task_agent.TaskCreate(message=request.text,
+            request_id=request.request_id, company_id=request.fields.company_id,
+            outcome='answer' if request.intent in ('stock_read', 'mcp_read', 'supplier_list', 'supplier_read', 'customer_list', 'customer_read') else 'verified_entry'))
     return await run_business_graph(request, principal, db)
+
+@router.post("/command")
+async def command(request: CommandRequest, principal: CurrentPrincipal, db: AsyncSession = Depends(get_db)) -> dict:
+    if request.attachments:
+        from app.services.chat_attachments import accept
+        return await accept(db, principal, request)
+    from app.services import business_router
+    if business_router.frontdoor_enabled():
+        if not request.request_id:
+            import secrets
+            request = request.model_copy(update={'request_id': secrets.token_hex(16)})
+        return await business_router.route(db, principal, request)
+    return await _legacy_command_fallback(request, principal, db)
 
 @router.post("/confirm")
 async def confirm(request: ApprovalRequest, principal: CurrentPrincipal, db: AsyncSession = Depends(get_db)) -> dict:

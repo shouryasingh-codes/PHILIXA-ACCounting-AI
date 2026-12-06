@@ -153,7 +153,7 @@ async def call_gemini_json(system_prompt,user_content,schema=None,timeout_second
     if not re.fullmatch(r'[A-Za-z0-9._-]{1,100}',model):raise EngineRequestError('provider_model_invalid')
     fallback_raw=os.getenv('PHILIXA_GEMINI_FALLBACK_MODEL','gemini-2.5-flash').removeprefix('models/').strip()
     if fallback_raw and not re.fullmatch(r'[A-Za-z0-9._-]{1,100}',fallback_raw):raise EngineRequestError('provider_model_invalid')
-    config={'temperature':0,'maxOutputTokens':2048,'responseMimeType':'application/json'}
+    config={'temperature':0,'maxOutputTokens':4096,'responseMimeType':'application/json'}
     if schema is not None:config['responseJsonSchema']=gemini_wire_schema(schema)
     payload={'systemInstruction':{'parts':[{'text':system_prompt}]},'contents':[{'role':'user','parts':[{'text':user_content}]}],'generationConfig':config}
     timing=TransportTiming(model)

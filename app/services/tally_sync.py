@@ -482,6 +482,9 @@ async def process_action(db,action,company):
         from app.services.bill_evaluation_service import posting_event
         await posting_event(db,action,'posting_result')
     await db.commit()
+    if action.status == 'verified' and getattr(company, 'organization_id', None):
+        from app.services.tally_purchase_history import invalidate_history_cache
+        await invalidate_history_cache(company.organization_id, company.id)
 
 async def sync_tick(ctx):
     from app.database.session import AsyncSessionLocal

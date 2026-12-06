@@ -8,7 +8,13 @@ from sqlalchemy import select
 from app.services import tally_sync as sync
 from app.services.purchase_identity import exact_master, master_identity
 from app.services.tally_connector import TallyError, name, value
-from app.services.tally_purchase_history import validate_query
+from app.services.tally_purchase_history import (
+    digest_query,
+    fetch_history_pages,
+    read_cached_history,
+    validate_query,
+    write_cached_history,
+)
 from app.services.tally_stock import resolve_scope
 from app.services.tally_sync import refresh_company, saved_snapshot
 from app.services.tally_sync_protocol import deserialize_catalog
@@ -96,9 +102,6 @@ async def _load_cache_items(db, company_id: str, folded_suppliers: dict[str, str
     return aggregated, seen_suppliers
 
 
-_ALLOWED_PARTIAL_ISSUES = {'Discounted historical line needs review.'}
-
-
 async def _load_live_tally_items(
     db, company, catalog: dict, missing_suppliers: list[str], *,
     partial_suppliers: dict[str, list[str]] | None = None,
@@ -120,7 +123,6 @@ async def _load_live_tally_items(
         prebound = dev if isinstance(dev, TallyDevice) else None
         if prebound is not None and hasattr(db, 'commit'):
             await db.commit()
-    op_extra = {'device': prebound} if prebound is not None else {}
     aggregated: dict[tuple[str, str], dict] = {}
     for sup in missing_suppliers[:10]:
         try:
@@ -133,28 +135,41 @@ async def _load_live_tally_items(
                     'from_date': start.isoformat(),
                     'to_date': today.isoformat(),
                 })
-                manifest = await sync.operation(db, company, 'purchase_history_read', payload=query, **op_extra)
-                hashes = manifest.get('hashes')
-                complete_flag = manifest.get('complete')
-                raw_issues = manifest.get('issues')
-                if complete_flag is True:
-                    pass
-                elif (complete_flag is False and isinstance(raw_issues, list) and raw_issues
-                      and set(raw_issues) <= _ALLOWED_PARTIAL_ISSUES):
-                    if partial_suppliers is not None:
-                        partial_suppliers[sup] = list(dict.fromkeys(raw_issues))
+                q_digest = digest_query(query)
+                can_cache = (
+                    isinstance(prebound, TallyDevice)
+                    and bool(getattr(prebound, 'credential_hash', None))
+                    and bool(getattr(company, 'organization_id', None))
+                )
+                cached = (
+                    await read_cached_history(company.organization_id, company.id, prebound.credential_hash, q_digest)
+                    if can_cache else None
+                )
+                if cached is not None:
+                    records, _, partial_issues = cached
                 else:
+                    manifest, records, partial_issues = await fetch_history_pages(
+                        sync.operation, db, company, query, max_pages=10, device=prebound,
+                    )
+                if records is None:
                     if partial_suppliers is not None:
-                        partial_suppliers[sup] = ['Incomplete live history']
+                        partial_suppliers[sup] = partial_issues
                     continue
-                if not isinstance(hashes, list) or len(hashes) > 10:
-                    continue
-                for page in range(len(hashes)):
-                    reply = await sync.operation(db, company, 'purchase_history_read', payload=query,
-                                                 generation=manifest['generation'], page=page, **op_extra)
-                    entries = reply.get('records')
-                    if isinstance(entries, list):
-                        _accumulate_history_records(aggregated, sup, entries)
+                if cached is None and can_cache:
+                    try:
+                        collected_at = datetime.fromisoformat(manifest['collected_at'])
+                        if collected_at.tzinfo is None:
+                            collected_at = sync.now()
+                    except (KeyError, TypeError, ValueError):
+                        collected_at = sync.now()
+                    await write_cached_history(
+                        company.organization_id, company.id, prebound.credential_hash,
+                        q_digest, records, collected_at, partial_issues,
+                    )
+                if partial_issues and partial_suppliers is not None:
+                    partial_suppliers[sup] = partial_issues
+                if records:
+                    _accumulate_history_records(aggregated, sup, records)
         except Exception:
             if partial_suppliers is not None:
                 partial_suppliers[sup] = ['Live history read unavailable']

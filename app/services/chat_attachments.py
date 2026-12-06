@@ -16,6 +16,50 @@ from app.services import bill_document_service as documents,purchase_draft_servi
 def enabled():return os.getenv('PHILIXA_CHAT_ATTACHMENTS_ENABLED','0')=='1'
 
 
+def normalize_command(text: str) -> str:
+    """Normalize informal Hinglish, phonetic typos, attached postpositions/particles and repeated characters."""
+    t = text.lower().strip()
+    t = re.sub(r'[\?!.,।/\\_~@#\$%\^&\*\(\)\[\]\{\}]+', ' ', t)
+    t = re.sub(r'(.)\1{2,}', r'\1', t)
+    t = re.sub(r'([^elos\s])\1+', r'\1', t)
+    t = re.sub(r'\b([a-z]{2,})(ki|ka|ke|ko|se|mai|mein|mey|pe|par)\b', r'\1 \2', t)
+    t = re.sub(r'\b(daal|dal|chadha|chada|charha|bana|kar|kr|punch|post|maar|mar)(de|do|krde|krdo|dena|karo|kro)\b', r'\1 \2', t)
+    t = re.sub(r'\b(bil|invoic|invoce)\b', 'bill', t)
+    t = re.sub(r'\b(enery|entri|antri|entree)\b', 'entry', t)
+    t = re.sub(r'\b(taly|talley|talli|tali)\b', 'tally', t)
+    t = re.sub(r'\b(mai|mein|mey)\b', 'me', t)
+    t = re.sub(r'\b(kro|karo)\b', 'kar do', t)
+    t = re.sub(r'\b(krde|karde)\b', 'kar de', t)
+    t = re.sub(r'\b(chada|charha)\b', 'chadha', t)
+    t = re.sub(r'\bdal\b', 'daal', t)
+    t = re.sub(r'\s+', ' ', t).strip()
+    return t
+
+
+def is_bill_entry_intent(message: str) -> bool:
+    """Detect whether an attachment upload message requests bill/voucher entry into Tally."""
+    norm = normalize_command(message)
+    if re.search(r'\b(?:what|kya|kiya|kitna|kitne|kaun|kaunsa|who|batao?|dikhao?|show|check|help|sukriya|thanks?|bye)\b', norm):
+        return False
+    if re.search(r'\b(?:aur|and|or)\b', norm):
+        return False
+    if re.search(r'\bprepare\b', norm):
+        return False
+    if re.search(r'\b(?:bina\s+puch\w*|without\s+ask\w*|saare|sare|sabhi|all\s+pending|pending\s+bills?|auto(?:matic|matically)?|khud\s+(?:hi|se))\b', norm):
+        return False
+    if re.search(r'\d+\s*(?:bags?|pcs?|nos?|kg|ton|box|boxes|rate|\/)', norm) or re.search(r'\brate\s*\d+', norm):
+        return False
+    has_entry_action = bool(re.search(r'\b(?:entry|enter|record|chadha(?:do|de|na)?|daal(?:do|de|na)?|punch(?:ing)?|post(?:ing)?|process(?:ing)?|maar(?:do|de|o)?|mar(?:do|de|o)?)\b', norm))
+    has_make_voucher = bool(re.search(r'\b(?:bana(?:do|de|na|o)?)\b', norm) and re.search(r'\b(?:bill|voucher|entry)\b', norm))
+    if not (has_entry_action or has_make_voucher):
+        return False
+    has_tally = bool(re.search(r'\btally\b', norm))
+    has_bill = bool(re.search(r'\b(?:bill|invoice|voucher|parcha|challan|document|file|pdf)\b', norm))
+    has_ref = bool(re.search(r'\b(?:is|isi|ye|yeh|yo|yahi|same|current|saved|uploaded|attached)\b', norm))
+    has_verb = bool(re.search(r'\b(?:kar|kr|karo|kro|karna|krna|de|do|dena|kariye|kijiye|maar|maaro|mar|maro)\b', norm))
+    return has_tally or has_bill or has_ref or (has_entry_action and has_verb)
+
+
 def referenced_bill_ids(message,choices):
     """Resolve explicit references against immutable message/page ordering only."""
     message=message.casefold()
@@ -72,7 +116,6 @@ async def accept(db,principal,request):
         # A new source must not silently replace an approved/active draft.
         raise HTTPException(409,'Send new files as a new task; existing task remains saved.')
     stamp=tasks.now();message_id=secrets.token_hex(16);task_id=secrets.token_hex(16)
-    from app.services.intent_router import is_bill_entry_intent
     has_entry = is_bill_entry_intent(request.text or '')
     outcome = 'verified_entry' if has_entry else 'answer'
     tool_groups = ['documents', 'purchase'] if has_entry else ['documents']
@@ -145,7 +188,6 @@ async def advance(db,principal,state,company_id,queue=None):
                 ' · '+str(content.get('invoice_number') or 'Invoice reference unclear')+
                 (' · Bill total ₹'+str(total) if total is not None else ' · Total review karein'))
     state['attachment_generations']={source['document_id']:source['extraction_generation'] for source in sources}
-    from app.services.intent_router import is_bill_entry_intent
     has_entry = state.get('outcome') == 'verified_entry' or any(is_bill_entry_intent(m) for m in state.get('messages', []))
     if len(all_drafts)==1:
         target_draft=all_drafts[0]['id']

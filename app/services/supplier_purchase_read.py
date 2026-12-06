@@ -3,8 +3,6 @@ import asyncio
 from datetime import datetime, timedelta
 import difflib
 from decimal import Decimal, InvalidOperation
-import hashlib
-import json
 import re
 from zoneinfo import ZoneInfo
 
@@ -13,12 +11,17 @@ from sqlalchemy import select
 from app.services import purchase_draft_service as drafts, tally_sync as sync
 from app.services.purchase_identity import master_fingerprint, master_identity, normalized
 from app.services.tally_connector import TallyError, name, value
-from app.services.tally_purchase_history import digest_query, validate_query
+from app.services.tally_purchase_history import (
+    digest_query,
+    fetch_history_pages,
+    read_cached_history,
+    validate_query,
+    write_cached_history,
+)
 from app.services.tally_supplier_codec import supplier_rows
 from app.services.tally_sync_protocol import deserialize_catalog
 
 
-_ALLOWED_PARTIAL_ISSUES = {'Discounted historical line needs review.'}
 _MAX_LIVE_SUPPLIERS = 25
 _NON_SUPPLIER_QUESTION_RE = re.compile(
     r'\b(?:kya|kiya|kaun|kaunsa|kitna|kitne|purchase|kharida|kharidte|kharide|pichhle|pichle|mahine|mahina|din|liya|liye|hua|hue|stock|sabhi|saare)\b',
@@ -336,50 +339,28 @@ async def _fetch_live_supplier_history(
         'from_date': start.isoformat(),
         'to_date': end.isoformat(),
     })
+    from app.models.tally import TallyDevice
+    q_digest = digest_query(query)
+    can_cache = (
+        isinstance(prebound_device, TallyDevice)
+        and bool(getattr(prebound_device, 'credential_hash', None))
+        and bool(getattr(company, 'organization_id', None))
+    )
+    if can_cache:
+        cached = await read_cached_history(
+            company.organization_id, company.id, prebound_device.credential_hash, q_digest
+        )
+        if cached is not None:
+            return cached
     if not skip_commit:
         await db.commit()  # No transaction/row lock held during connector I/O.
-    op_kwargs = {'payload': query}
-    if prebound_device is not None:
-        op_kwargs['device'] = prebound_device
-    manifest = await sync.operation(db, company, 'purchase_history_read', **op_kwargs)
-    binding = {'company': company.name, 'identity': identity, 'query': digest_query(query)}
-    hashes = manifest.get('hashes')
-    complete_flag = manifest.get('complete')
-    raw_issues = manifest.get('issues')
-    partial_issues: list[str] = []
-    manifest_ok = False
-    if complete_flag is True:
-        manifest_ok = True
-    elif (complete_flag is False and isinstance(raw_issues, list) and raw_issues
-          and set(raw_issues) <= _ALLOWED_PARTIAL_ISSUES):
-        manifest_ok = True
-        partial_issues = list(dict.fromkeys(raw_issues))
-    if (any(manifest.get(k) != v for k, v in binding.items()) or
-        not manifest_ok or not isinstance(hashes, list) or len(hashes) > 50 or
-        not re.fullmatch('[a-f0-9]{32}', str(manifest.get('generation', ''))) or
-        type(manifest.get('count')) is not int or not 0 <= manifest['count'] <= 5000):
-        raise _LiveEvidenceError('Incomplete history manifest')
+    binding = {'company': company.name, 'identity': identity, 'query': q_digest}
+    manifest, records, partial_issues = await fetch_history_pages(
+        sync.operation, db, company, query,
+        max_pages=50, device=prebound_device, strict_binding=binding,
+        now_fn=sync.now, error_cls=_LiveEvidenceError,
+    )
     collected = datetime.fromisoformat(manifest['collected_at'])
-    if collected.tzinfo is None or not -60 <= (sync.now() - collected).total_seconds() <= 120:
-        raise _LiveEvidenceError('History capture stale')
-    records = []
-    size = 0
-    for page, expected in enumerate(hashes):
-        page_kwargs = {'payload': query, 'generation': manifest['generation'], 'page': page}
-        if prebound_device is not None:
-            page_kwargs['device'] = prebound_device
-        reply = await sync.operation(db, company, 'purchase_history_read', **page_kwargs)
-        entries = reply.get('records')
-        encoded = json.dumps(entries, sort_keys=True).encode()
-        size += len(encoded)
-        if (any(reply.get(k) != v for k, v in binding.items()) or
-            reply.get('generation') != manifest['generation'] or reply.get('page') != page or
-            not isinstance(entries, list) or not 1 <= len(entries) <= 100 or size > 10_000_000 or
-            hashlib.sha256(encoded).hexdigest() != expected):
-            raise _LiveEvidenceError('History page incomplete')
-        records.extend(entries)
-    if len(records) != manifest['count']:
-        raise _LiveEvidenceError('History row coverage mismatch')
     indexed = {master_identity(i): i for i in items}
     seen = set()
     normalized_records = []
@@ -400,6 +381,11 @@ async def _fetch_live_supplier_history(
             raise _LiveEvidenceError('History source evidence invalid')
         seen.add(key)
         normalized_records.append({**row, 'voucher_type': row.get('voucher_type') or 'Purchase'})
+    if can_cache:
+        await write_cached_history(
+            company.organization_id, company.id, prebound_device.credential_hash,
+            q_digest, normalized_records, collected, partial_issues,
+        )
     return normalized_records, collected, partial_issues
 
 
@@ -666,8 +652,14 @@ async def read(db, principal, company_id, supplier=None, from_date=None, to_date
 
             if len(targets) == 1 and supplier is not None:
                 # Single-supplier strict behavior: fail closed on incomplete/corrupt manifest without partial DB mix.
+                from app.models.tally import TallyDevice
                 party = targets[0]
-                recs, collected, p_issues = await _fetch_live_supplier_history(db, company, identity, party, items, start, end)
+                dev = await sync.bound_device(db, company)
+                prebound = dev if isinstance(dev, TallyDevice) else None
+                recs, collected, p_issues = await _fetch_live_supplier_history(
+                    db, company, identity, party, items, start, end,
+                    prebound_device=prebound,
+                )
                 live_protocol_started = True
                 collected_latest = collected
                 if p_issues:

@@ -11,7 +11,7 @@ from app.models.purchase_draft import PurchaseDraft
 from app.services import chat_attachments as service, business_conversation_service as chats
 from app.services import purchase_draft_service as drafts
 from app.services.business_command_service import CommandRequest
-from app.services.intent_router import is_bill_entry_intent
+from app.services.chat_attachments import is_bill_entry_intent
 from app.services.task_agent_runtime import Tool, ToolResult, run, format_tally_blockers
 from scripts.test_bill_documents import DocumentTests
 

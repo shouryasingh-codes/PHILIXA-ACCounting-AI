@@ -1,9 +1,16 @@
 name: philixa-prod
 
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "3"
+
 services:
   db:
     image: pgvector/pgvector:pg15
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
@@ -21,6 +28,7 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:6380:6379"
     volumes:
@@ -35,6 +43,7 @@ services:
     image: minio/minio:latest
     pull_policy: never
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "127.0.0.1:9100:9000"
       - "127.0.0.1:9101:9001"
@@ -54,6 +63,7 @@ services:
     build: .
     image: philixa-app:latest
     restart: unless-stopped
+    logging: *default-logging
     ports:
       - "8000:8000"
     env_file:
@@ -85,6 +95,7 @@ services:
     image: philixa-app:latest
     pull_policy: never
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
@@ -109,6 +120,7 @@ services:
     image: philixa-app:latest
     pull_policy: never
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:
@@ -133,6 +145,7 @@ services:
     image: philixa-app:latest
     pull_policy: never
     restart: unless-stopped
+    logging: *default-logging
     env_file:
       - .env
     environment:

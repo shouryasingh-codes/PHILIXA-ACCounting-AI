@@ -27,7 +27,7 @@ async def start_transport():
         return
     # TLS verification remains enabled; no credentials on the shared client.
     client=http_client(timeout=httpx.Timeout(20,connect=5,write=5,pool=2),
-        limits=httpx.Limits(max_connections=10,max_keepalive_connections=5,keepalive_expiry=45),
+        limits=httpx.Limits(max_connections=10,max_keepalive_connections=5,keepalive_expiry=300),
         follow_redirects=False)
     _transports[loop]={'client':client,'owners':1}
 
@@ -101,7 +101,11 @@ async def get_active_engine():
     if os.getenv('PYTEST_CURRENT_TEST'):return 'groq'
     try:
         async with asyncio.timeout(2):
-            redis=await get_redis_client(); value=await redis.get(REDIS_KEY)
+            redis=await get_redis_client()
+            try:
+                value=await redis.get(REDIS_KEY)
+            finally:
+                await redis.aclose()
         if value:
             value=value.decode() if isinstance(value,bytes) else str(value)
             if value in ('groq','gemini'):return value
@@ -117,7 +121,11 @@ async def set_active_engine(engine):
     if engine not in ('groq','gemini'):raise ValueError('Unsupported AI provider')
     try:
         async with asyncio.timeout(2):
-            redis=await get_redis_client();await redis.set(REDIS_KEY,engine)
+            redis=await get_redis_client()
+            try:
+                await redis.set(REDIS_KEY,engine)
+            finally:
+                await redis.aclose()
     except Exception:raise EngineRequestError('provider_selection_unavailable') from None
     return engine
 

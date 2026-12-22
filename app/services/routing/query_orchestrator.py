@@ -324,13 +324,18 @@ def _format_analytics_response(
             top_val = _format_cell(primary_m, top.get(primary_m), True)
             if primary_m in QTY_METRICS and top.get("unit"):
                 top_val = f"{top_val} {top['unit']}"
+            elif primary_m == "avg_rate" and top.get("unit"):
+                top_val = f"{top_val} / {top['unit']}"
             extra = ""
             if len(rows) > 1 and primary_m in totals and primary_m not in QTY_METRICS:
                 extra = f" · Total ({len(rows)} rows): **{_format_cell(primary_m, totals[primary_m], True)}**"
             elif mixed_unit and primary_m in QTY_METRICS:
                 extra = " · Alag-alag units ko alag rakha gaya hai (unit-wise breakdown neeche hai)"
             period_tag = f" ({period_str})" if period_str else ""
-            headline = f"**{company_name}**{period_tag} — {match_prefix}Top **{top_label}**: **{top_val}**{extra}."
+            if len(rows) == 1 and (primary_m == "avg_rate" or any(f.field == label_dim for f in query.filters)):
+                headline = f"**{company_name}**{period_tag} — {match_prefix}**{top_label}** ({_METRIC_LABELS.get(primary_m, primary_m)}): **{top_val}**."
+            else:
+                headline = f"**{company_name}**{period_tag} — {match_prefix}Top **{top_label}**: **{top_val}**{extra}."
 
     if query.dataset == "company_profile":
         headers = [_DIM_LABELS.get(d, d) for d in dims]

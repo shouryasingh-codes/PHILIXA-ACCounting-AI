@@ -24,7 +24,7 @@ $runtimeOptions = @()
 foreach ($entry in $runtimeData) { $runtimeOptions += @('--add-data', "$($entry.source);$($entry.destination)") }
 $packageName = "PhilixaTallyConnectorSetup-$connectorVersion"
 $candidateDir = Join-Path $projectRoot 'data\connector-candidates'
-$mcpOptions = @('--add-data', "$projectRoot\app\services\tally_mcp_registry.json;app\services")
+$mcpOptions = @('--add-data', "$projectRoot\app\services\tally\tally_mcp_registry.json;app\services\tally")
 if ($WithMcp) {
     if ($CachedMcpBundle) {
         $bundlePath = (Resolve-Path -LiteralPath $CachedMcpBundle).Path

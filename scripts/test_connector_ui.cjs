@@ -64,6 +64,12 @@ async function flush(){for(let i=0;i<12;i++)await Promise.resolve();}
   status={...status,distribution:{channel:'unavailable',url:null},diagnostics:null};
   await intervals[0]();await flush();
   assert.equal(node('tallyDownload').dataset.channel,'legacy');
+  status={...status,connection_state:'live_available',alter_sync_update_required:true};
+  await intervals[0]();await flush();
+  assert.equal(node('tallyDownload').hidden,false,'paired live PC needing v13 must show download button');
+  assert.equal(node('tallyDownload').textContent,'Download updated Tally Connector');
+  assert.match(node('tallyReadStatus').textContent,/Auto-sync/);
+  status={...status,alter_sync_update_required:false};
   status={...status,companies:[{name:'Remote Practice'}]};
   const beforeSetup=window.fetchWithAuth;
   window.fetchWithAuth=async(url,opts)=>{

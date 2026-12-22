@@ -3,6 +3,7 @@ import asyncio
 import base64
 import ctypes
 from ctypes import wintypes
+import gzip
 import json
 import os
 from pathlib import Path
@@ -464,11 +465,11 @@ class Connect:
         if self.settings.get('port'):ports=[self.settings['port']]
         state='closed' if not running else 'unreachable'
         companies=[]
-        deadline=time.monotonic()+10
+        deadline=time.monotonic()+14
         for port in ports:
             if time.monotonic()>=deadline:break
             try:
-                companies=asyncio.run(asyncio.wait_for(local_operation('discover',port=port),timeout=min(4,max(.1,deadline-time.monotonic()))))['companies']
+                companies=asyncio.run(asyncio.wait_for(local_operation('discover',port=port),timeout=min(8,max(.1,deadline-time.monotonic()))))['companies']
                 state='available';break
             except (TallyError,OSError,TimeoutError):continue
         present={(c['identity'],c['name']) for c in companies}
@@ -494,7 +495,24 @@ class Connect:
                 while not self.stop.is_set():
                     try:
                         approved = list(self._approved_companies or [])
-                        self.health = self.check_health(approved)
+                        # Avoid competing with an active Tally job on single-threaded port 9000.
+                        wait_end = time.monotonic() + 6.0
+                        while self.busy and not self.stop.is_set() and time.monotonic() < wait_end:
+                            self.stop.wait(0.25)
+                        if self.stop.is_set():
+                            break
+                        prev_available = isinstance(self.health, dict) and self.health.get('tally_state') == 'available'
+                        approved_ids = {c['identity'] for c in approved}
+                        prev_ids = {c['identity'] for c in (self.health.get('companies') or [])} if prev_available else set()
+                        if self.busy and prev_available and approved_ids == prev_ids:
+                            health = self.health
+                        else:
+                            health = self.check_health(approved)
+                            if health.get('tally_state') == 'unreachable' and prev_available and not self.stop.is_set():
+                                self.stop.wait(1.0)
+                                if not self.stop.is_set() and not self.busy:
+                                    health = self.check_health(approved)
+                        self.health = health
                         hb_client.post(url + '/helper/heartbeat', json=self.health).raise_for_status()
                         if is_packaged() and self.health.get('tally_state') == 'available' and self.health.get('companies') and all(c['reachable'] for c in self.health['companies']):
                             from helper.legacy_retirement import retire_after_verified_read
@@ -559,8 +577,17 @@ class Connect:
                             self.notify(error+'. Tally Exchange → Configure / Data Synchronisation: Server/Both aur local port set karein; company load karein. Menu version ke hisaab se badal sakta hai.')
                         else:
                             payload = {'id':job['id'],'data':result}
-                            if len(json.dumps(payload).encode()) > 2_000_000: payload = {'id':job['id'],'error':'Response too large'}
-                        published = client.post(url+'/helper/results',json=payload)
+                            if len(json.dumps(payload, separators=(',', ':')).encode('utf-8')) > 2_000_000:
+                                payload = {'id':job['id'],'error':'Response too large'}
+                        raw_bytes = json.dumps(payload, separators=(',', ':')).encode('utf-8')
+                        if envelope.get('accept_gzip') and len(raw_bytes) > 4096:
+                            published = client.post(
+                                url+'/helper/results',
+                                content=gzip.compress(raw_bytes, compresslevel=6),
+                                headers={'Content-Type':'application/json','Content-Encoding':'gzip'},
+                            )
+                        else:
+                            published = client.post(url+'/helper/results',json=payload)
                         if published.status_code not in (200,410): published.raise_for_status()
                     except Exception as exc:
                         if isinstance(exc, FileNotFoundError):

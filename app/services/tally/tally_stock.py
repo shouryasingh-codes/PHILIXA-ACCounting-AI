@@ -14,6 +14,11 @@ def read_timeout():
     except ValueError:return 8
 
 
+def complete_stock_timeout():
+    try:return max(8,min(35,float(os.getenv('PHILIXA_COMPLETE_STOCK_TIMEOUT_SECONDS','22'))))
+    except ValueError:return 22
+
+
 async def read_complete_stock(company):
     """Fresh generation-bound read using the connector's paginated protocol.
 
@@ -109,7 +114,7 @@ async def read_stock(db, principal, parsed, scope=None):
                     operation = read_complete_stock(company)
                 else:
                     operation = request_job(devices[company.device_id], 'stock', company=company.name, identity=company.identity, as_of=as_of, item_query=query_arg) if company.device_id else local_operation('stock', company=company.name, identity=company.identity, as_of=as_of, item_query=query_arg)
-                data = await asyncio.wait_for(operation, timeout=read_timeout())
+                data = await asyncio.wait_for(operation, timeout=complete_stock_timeout() if (company.device_id and all_stock) else read_timeout())
                 validate_stock_data(data)
                 if data.get('identity') != company.identity or data.get('company') != company.name or data.get('as_of') != as_of:
                     raise TallyError('Helper response company/date mismatch.')

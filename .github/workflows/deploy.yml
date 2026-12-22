@@ -83,6 +83,8 @@ jobs:
             df -h /
             sudo docker image prune -f
             sudo docker builder prune -f --filter "until=24h"
+            sudo journalctl --vacuum-size=200M || true
+            sudo apt-get clean || true
             AVAIL_KB=$(df --output=avail / | tail -1 | tr -d ' ')
             if [ "${AVAIL_KB:-0}" -lt 6291456 ]; then
               sudo docker container prune -f

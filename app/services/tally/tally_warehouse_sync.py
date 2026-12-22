@@ -1620,8 +1620,18 @@ async def sync_company_warehouse(
             raise
 
 
+_LAST_ALTER_SYNC_TICK_MONO: float = 0.0
+_ALTER_SYNC_MIN_INTERVAL_S: float = 20.0
+
+
 async def alter_sync_tick(ctx: Any) -> None:
     """Periodic ARQ worker job syncing all enabled Tally companies via AlterID."""
+    global _LAST_ALTER_SYNC_TICK_MONO
+    now_mono = time.monotonic()
+    if _LAST_ALTER_SYNC_TICK_MONO and (now_mono - _LAST_ALTER_SYNC_TICK_MONO) < _ALTER_SYNC_MIN_INTERVAL_S:
+        return
+    _LAST_ALTER_SYNC_TICK_MONO = now_mono
+
     from app.database.session import AsyncSessionLocal
 
     async with AsyncSessionLocal() as db:
@@ -1638,3 +1648,4 @@ async def alter_sync_tick(ctx: Any) -> None:
             except Exception as exc:
                 await db.rollback()
                 logger.error("alter_sync_tick company=%s error=%s", company_id, type(exc).__name__)
+    _LAST_ALTER_SYNC_TICK_MONO = time.monotonic()

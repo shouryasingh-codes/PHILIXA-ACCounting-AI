@@ -382,3 +382,115 @@ async def test_run_analytics_query_fallback_passes_latest_ranking(monkeypatch):
     assert captured["ranking"] == "latest"
     assert result["ranking"] == "latest"
     assert result["status"] == "completed"
+
+
+def test_resolve_strips_stray_document_fields_for_non_document_intent():
+    wire = intent_router_model.WireRoute(
+        intent="purchase",
+        context_relation="standalone",
+        document_fields=["lines"],
+    )
+    decision = intent_router_model.resolve(
+        wire,
+        {"today_date": "2026-12-19", "company_id": "c1"},
+        "maine cement ke 5bags or kharide per bag 350rs",
+    )
+    assert decision.intent == "purchase"
+    assert decision.handler == "agent"
+    assert decision.document_fields == []
+
+
+def test_compact_context_strips_empty_and_trims_recent_messages():
+    ctx = {
+        "company_id": "c1",
+        "today_date": "2026-12-19",
+        "can_continue": False,
+        "focused": False,
+        "task_id": None,
+        "draft_id": "",
+        "choices": [],
+        "pending_field": None,
+        "last_read": {"intent": "analytics_query"},
+        "attachment_index": [{"document_id": "d1"}],
+        "recent_messages": [
+            {"role": "user", "text": f"msg-{i}-" + ("x" * 400)}
+            for i in range(6)
+        ],
+    }
+    compacted = intent_router_model._compact_context(ctx)
+    assert compacted["company_id"] == "c1"
+    assert compacted["can_continue"] is False
+    assert compacted["focused"] is False
+    assert compacted["last_read"] == {"intent": "analytics_query"}
+    assert compacted["attachment_index"] == [{"document_id": "d1"}]
+    assert "task_id" not in compacted
+    assert "draft_id" not in compacted
+    assert "choices" not in compacted
+    assert "pending_field" not in compacted
+    assert len(compacted["recent_messages"]) == 4
+    assert compacted["recent_messages"][0]["text"].startswith("msg-2-")
+    assert len(compacted["recent_messages"][0]["text"]) == 300
+
+
+def test_complete_stock_timeout_separated_from_single_item_timeout(monkeypatch):
+    from app.services.tally import tally_stock
+
+    monkeypatch.delenv("PHILIXA_STOCK_READ_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("PHILIXA_COMPLETE_STOCK_TIMEOUT_SECONDS", raising=False)
+    assert tally_stock.read_timeout() == 8
+    assert tally_stock.complete_stock_timeout() == 22
+
+    monkeypatch.setenv("PHILIXA_COMPLETE_STOCK_TIMEOUT_SECONDS", "30")
+    assert tally_stock.complete_stock_timeout() == 30
+    assert tally_stock.read_timeout() == 8
+
+
+def test_format_analytics_response_single_item_avg_rate_headline():
+    from app.services.routing.query_orchestrator import _format_analytics_response
+
+    q_single = SemanticQuery(
+        dataset="purchase_items",
+        metrics=["avg_rate"],
+        dimensions=["item_name", "unit"],
+        filters=[SemanticFilter(field="item_name", op="eq", value="Cement")],
+        order_by="avg_rate",
+        order_dir="desc",
+        limit=1,
+    )
+    headline_single, _ = _format_analytics_response(
+        "Philixa Test",
+        q_single,
+        {
+            "rows": [{"item_name": "Cement", "unit": "bags", "avg_rate": "350.00"}],
+            "dimensions": ["item_name", "unit"],
+            "metrics": ["avg_rate"],
+            "totals": {},
+            "watermark": {"last_synced_at": "2026-12-17T12:11:42+05:30", "last_voucher_alter_id": 38},
+        },
+    )
+    assert headline_single == "**Philixa Test** — **Cement** (Avg Rate): **₹350 / bags**."
+    assert "Top " not in headline_single
+
+    q_rank = SemanticQuery(
+        dataset="purchase_items",
+        metrics=["total_spend"],
+        dimensions=["item_name"],
+        order_by="total_spend",
+        order_dir="desc",
+        limit=5,
+    )
+    headline_rank, _ = _format_analytics_response(
+        "Philixa Test",
+        q_rank,
+        {
+            "rows": [
+                {"item_name": "Monitor", "total_spend": "91200.00"},
+                {"item_name": "Cement", "total_spend": "8750.00"},
+            ],
+            "dimensions": ["item_name"],
+            "metrics": ["total_spend"],
+            "totals": {"total_spend": "99950.00"},
+            "watermark": {"last_synced_at": "2026-12-17T12:11:42+05:30", "last_voucher_alter_id": 38},
+        },
+    )
+    assert "Top **Monitor**: **₹91,200**" in headline_rank

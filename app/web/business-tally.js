@@ -45,8 +45,9 @@
     const download=document.getElementById('tallyDownload');
     const storeUrl=data.distribution?.channel==='store'?data.distribution.url:null;
     download.hidden=!(storeUrl || data.installer_url) || !data.can_configure;
-    download.textContent=(data.helper_update_required || data.customer_ledger_update_required || data.diagnostics_update_required || data.connection_state==='update_required')?'Download updated Tally Connector':'Download Tally Connector';
+    download.textContent=(data.helper_update_required || data.customer_ledger_update_required || data.diagnostics_update_required || data.alter_sync_update_required || data.connection_state==='update_required')?'Download updated Tally Connector':'Download Tally Connector';
     if(data.customer_ledger_update_required)readStatus.textContent+=' Customer ko Tally ledger mein save karne ke liye Connector update chahiye; existing pairing retained rahegi.';
+    if(data.alter_sync_update_required && data.connection_state!=='update_required')readStatus.textContent+=' Auto-sync ke liye updated Tally Connector install karein; existing pairing retained rahegi.';
     download.dataset.channel=storeUrl?'store':'legacy';
     if(storeUrl)download.textContent='Get Tally Connector from Microsoft Store';
     download.dataset.paired=String(data.paired);download.dataset.url=storeUrl || data.installer_url || '';

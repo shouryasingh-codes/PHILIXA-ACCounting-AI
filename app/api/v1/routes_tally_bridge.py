@@ -2,6 +2,7 @@
 import json
 import os
 import secrets
+import zlib
 from datetime import datetime, timezone
 from typing import Literal
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
@@ -28,8 +29,8 @@ router = APIRouter(prefix='/integrations/tally', tags=['Tally Connect'])
 def installer_path(capability='base'):
     # Prefer released builds only; never distribute an MCP candidate by accident.
     versions = ('3.5.1',) if capability=='gst_purchase' else ('3.5.1','3.5.0','3.4.0') if capability=='multi_purchase' else ('3.5.1','3.5.0','3.4.0','3.3.1','3.3.0') if capability == 'customer_ledger' else ('3.5.1','3.5.0','3.4.0','3.3.1','3.1.1')
-    # Protocol 10 candidate is withheld until packaged transport acceptance passes.
-    versions=('3.6.0',)+versions
+    # Prefer newest Protocol 13 connector build first when present on disk.
+    versions=('3.8.1','3.8.0','3.7.1','3.7.0','3.6.0')+versions
     return next((p for version in versions if (p := Path('data/downloads/PhilixaTallyConnectorSetup-'+version+'.exe')).is_file()), None)
 
 @router.get('/helper/download')
@@ -240,8 +241,9 @@ async def helper_status(principal: CurrentPrincipal, db: AsyncSession = Depends(
             'purchase_history_update_required':bool(device and protocol not in ('10','11','12','13')),
             'goods_receipt_capable':bool(device and online and protocol in ('11','12','13')),
             'alter_sync_capable':bool(device and online and protocol == '13'),
+            'alter_sync_update_required':bool(device and protocol != '13'),
             'distribution': approved_distribution(),
-            'installer_url': os.getenv('PHILIXA_CONNECT_INSTALLER_URL') or ('/api/v1/integrations/tally/helper/download?capability=multi_purchase' if device and protocol not in ('7','8','9','10') and installer_path('multi_purchase') else '/api/v1/integrations/tally/helper/download?capability=customer_ledger' if device and protocol not in ('6','7','8','9','10') and installer_path('customer_ledger') else '/api/v1/integrations/tally/helper/download' if installer_path() else None),
+            'installer_url': os.getenv('PHILIXA_CONNECT_INSTALLER_URL') or ('/api/v1/integrations/tally/helper/download?capability=multi_purchase' if device and protocol not in ('7','8','9','10','11','12','13') and installer_path('multi_purchase') else '/api/v1/integrations/tally/helper/download?capability=customer_ledger' if device and protocol not in ('6','7','8','9','10','11','12','13') and installer_path('customer_ledger') else '/api/v1/integrations/tally/helper/download' if installer_path() else None),
             'local_available': os.getenv('PHILIXA_TALLY_ALLOW_LOCAL_READS','0') == '1',
             'companies': [{'id': r.id, 'identity': r.identity, 'name': r.name, 'aliases': r.aliases, 'member_ids': r.member_ids if principal.role in ('owner','admin') else []} for r in rows]}
 
@@ -443,7 +445,7 @@ async def jobs(protocol_version:int=1, device: TallyDevice = Depends(device_auth
             if not cfg or not cfg.test_company or cfg.version!=action.connection_version or expected_config!=job.get('config') or not actor or not actor.is_active or not member or member.status!='active' or member.role not in ('owner','admin'):
                 raise HTTPException(403,'Purchase permission/configuration changed')
         job.pop('credential_version', None)
-        return {'device_id': device.id, 'job': job, 'approved_companies': descriptors}
+        return {'device_id': device.id, 'job': job, 'approved_companies': descriptors, 'accept_gzip': True}
     finally: await redis.aclose()
 
 @router.post('/helper/results')
@@ -452,7 +454,22 @@ async def results(request: Request, device: TallyDevice = Depends(device_auth), 
     async for chunk in request.stream():
         raw.extend(chunk)
         if len(raw) > 2_000_000: raise HTTPException(413,'Result too large')
-    try: body = JobResult.model_validate_json(bytes(raw))
+    encoding = (request.headers.get('content-encoding') or '').strip().lower()
+    if encoding == 'gzip':
+        try:
+            decomp = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            decoded = decomp.decompress(bytes(raw), max_length=2_000_001)
+            if len(decoded) > 2_000_000 or decomp.unconsumed_tail:
+                raise HTTPException(413,'Result too large')
+            tail = decomp.flush()
+            if len(decoded) + len(tail) > 2_000_000:
+                raise HTTPException(413,'Result too large')
+            payload_bytes = decoded + tail
+        except zlib.error:
+            raise HTTPException(422,'Invalid helper result')
+    else:
+        payload_bytes = bytes(raw)
+    try: body = JobResult.model_validate_json(payload_bytes)
     except ValidationError: raise HTTPException(422,'Invalid helper result')
     if (body.data is None) == (body.error is None): raise HTTPException(422,'Exactly one of data/error required')
     # Serialize credential/revocation changes without conflicting with the FK

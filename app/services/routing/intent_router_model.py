@@ -147,6 +147,8 @@ def resolve(wire,context,message=''):
     ranking = question.ranking if (wire.intent == 'purchase_history_read' and question is not None) else None
     if wire.intent != 'analytics_query':
         dump['analytics'] = None
+    if wire.intent != 'document_question':
+        dump['document_fields'] = []
     target_draft_id=wire.document_draft_id if (handler=='domain_document' or wire.intent in ('bill_processing','master_creation')) else None
     return RouteDecision(**dump,report_dates=report_dates,ranking=ranking,target_draft_id=target_draft_id,master_targets=master_targets,
         restrictions=restrictions,handler=handler,relation=relation,
@@ -208,17 +210,43 @@ def routing_schema():
     return schema
 
 
+def _compact_context(context: dict) -> dict:
+    """Strip empty keys and cap recent history before sending to routing LLM."""
+    if not isinstance(context, dict):
+        return {}
+    out = {}
+    for k, v in context.items():
+        if k == 'recent_messages' and isinstance(v, list):
+            if v:
+                trimmed = []
+                for m in v[-4:]:
+                    if isinstance(m, dict):
+                        entry = dict(m)
+                        if isinstance(entry.get('text'), str):
+                            entry['text'] = entry['text'][:300]
+                        trimmed.append(entry)
+                    elif isinstance(m, str):
+                        trimmed.append(m[:300])
+                    else:
+                        trimmed.append(m)
+                out[k] = trimmed
+            continue
+        if isinstance(v, bool) or (v is not None and v != [] and v != ''):
+            out[k] = v
+    return out
+
+
 def payload(message,context):
     schema=routing_schema()
     return dict(model='openai/gpt-oss-20b',temperature=0,reasoning_effort='low',max_completion_tokens=1024,
         messages=[{'role':'system','content':SYSTEM},
-                  {'role':'user','content':json.dumps({'product_capabilities':conversation_capabilities(),'context':context,'current_message':message},ensure_ascii=False)}],
+                  {'role':'user','content':json.dumps({'product_capabilities':conversation_capabilities(),'context':_compact_context(context),'current_message':message},ensure_ascii=False)}],
         response_format={'type':'json_schema','json_schema':{'name':'intent_route','strict':True,'schema':schema}})
 
 
 async def _classify_gemini(message, context, *, timeout_seconds=12):
     from app.ai.engine_manager import call_gemini_json
-    user_json = json.dumps({'product_capabilities':conversation_capabilities(),'context':context,'current_message':message},ensure_ascii=False)
+    user_json = json.dumps({'product_capabilities':conversation_capabilities(),'context':_compact_context(context),'current_message':message},ensure_ascii=False)
     content, usage = await call_gemini_json(SYSTEM, user_json, schema=routing_schema(), timeout_seconds=timeout_seconds)
     return content, {'usage': usage}
 
@@ -255,7 +283,8 @@ async def classify(message,context,route_id):
 
     if engine == "gemini":
         try:
-            content, data = await _classify_gemini(message, context, timeout_seconds=20)
+            router_timeout = max(6.0, min(25.0, float(os.getenv('PHILIXA_ROUTER_GEMINI_TIMEOUT_SECONDS', '20') or '20')))
+            content, data = await _classify_gemini(message, context, timeout_seconds=router_timeout)
         except (EngineRequestError, EngineTimeout) as exc:
             failover_eligible = (
                 isinstance(exc, EngineTimeout)

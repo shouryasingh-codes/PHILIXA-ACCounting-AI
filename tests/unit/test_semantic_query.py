@@ -494,3 +494,176 @@ def test_format_analytics_response_single_item_avg_rate_headline():
         },
     )
     assert "Top **Monitor**: **₹91,200**" in headline_rank
+
+
+def test_purchase_history_analytics_spec_all_modes():
+    from app.services.routing.business_router import _purchase_history_analytics_spec
+    from app.services.routing.intent_router import RouteDecision
+
+    def _dec(ranking=None, party=None, item=None):
+        return RouteDecision(
+            intent="purchase_history_read",
+            relation="standalone",
+            handler="domain_read",
+            ranking=ranking,
+            party_name=party,
+            item_name=item,
+            reason="test",
+        )
+
+    latest = _purchase_history_analytics_spec(_dec("latest"))
+    assert latest.dataset == "purchase_items"
+    assert latest.metrics == ["total_amount", "total_qty"]
+    assert latest.dimensions == ["voucher_date", "party_name", "item_name"]
+    assert latest.order_by == "voucher_date"
+    assert latest.order_dir == "desc"
+    assert latest.limit == 5
+
+    latest_filtered = _purchase_history_analytics_spec(_dec("latest", party="TimeNet"))
+    assert latest_filtered.parties == ["TimeNet"]
+    assert latest_filtered.limit == 25
+
+    top_sup = _purchase_history_analytics_spec(_dec("top_supplier"))
+    assert top_sup.metrics == ["total_spend", "voucher_count"]
+    assert top_sup.dimensions == ["party_name"]
+    assert top_sup.order_by == "total_spend"
+    assert top_sup.limit == 25
+
+    top_sup_item = _purchase_history_analytics_spec(_dec("top_supplier", item="Cement"))
+    assert top_sup_item.metrics == ["total_spend", "total_qty", "voucher_count"]
+    assert top_sup_item.dimensions == ["party_name"]
+    assert top_sup_item.items == ["Cement"]
+
+    top_spend = _purchase_history_analytics_spec(_dec("top_spend"))
+    assert top_spend.metrics == ["total_spend", "total_qty"]
+    assert top_spend.dimensions == ["item_name", "party_name"]
+    assert top_spend.order_by == "total_spend"
+
+    top_qty = _purchase_history_analytics_spec(_dec("top_qty"))
+    assert top_qty.metrics == ["total_qty", "total_spend"]
+    assert top_qty.dimensions == ["item_name", "party_name"]
+    assert top_qty.order_by == "total_qty"
+
+    unranked = _purchase_history_analytics_spec(_dec(None, party="Sharma Traders"))
+    assert unranked.metrics == ["total_qty", "total_spend"]
+    assert unranked.dimensions == ["party_name", "item_name"]
+    assert unranked.parties == ["Sharma Traders"]
+    assert unranked.order_by == "total_spend"
+
+
+@pytest.mark.asyncio
+async def test_run_analytics_query_preserves_fallback_ranking_on_oserror(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.purchase import purchase_draft_service as drafts
+    from app.services.routing import query_orchestrator
+    from app.services.tally import supplier_purchase_read
+
+    company = SimpleNamespace(id="c1", name="Philixa Test")
+    principal = SimpleNamespace(organization_id="org-1", user_id="u1")
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
+    monkeypatch.setattr(
+        query_orchestrator,
+        "execute_semantic_query",
+        AsyncMock(side_effect=OSError("db unreachable")),
+    )
+
+    for expected_ranking in ("top_spend", None):
+        hist_mock = AsyncMock(
+            return_value={
+                "response": "Live fallback ok",
+                "data_source": "live",
+                "response_kind": "purchase_history",
+                "status": "completed",
+            }
+        )
+        monkeypatch.setattr(supplier_purchase_read, "read", hist_mock)
+        spec = AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_qty", "total_spend"],
+            dimensions=["party_name", "item_name"],
+            order_by="total_spend",
+            order_dir="desc",
+            limit=25,
+        )
+        res = await run_analytics_query(
+            object(),
+            principal,
+            "c1",
+            "sabse jada stock kis se se kharida",
+            context={"today_date": "2026-12-22"},
+            analytics_spec=spec,
+            fallback_ranking=expected_ranking,
+        )
+        assert res["response_kind"] == "purchase_history"
+        assert res["data_source"] == "live"
+        assert hist_mock.await_args.kwargs["ranking"] == expected_ranking
+
+
+@pytest.mark.asyncio
+async def test_dispatch_purchase_history_top_supplier_uses_warehouse_first(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.purchase import purchase_draft_service as drafts
+    from app.services.routing import business_router, query_orchestrator
+    from app.services.routing.intent_router import RouteDecision
+    from app.services.tally import supplier_purchase_read
+
+    company = SimpleNamespace(id="c1", name="Philixa Test")
+    principal = SimpleNamespace(organization_id="org-1", user_id="u1")
+    request = SimpleNamespace(text="sabse jada stock kis se se kharida")
+    decision = RouteDecision(
+        intent="purchase_history_read",
+        relation="standalone",
+        handler="domain_read",
+        ranking="top_supplier",
+        reason="test",
+    )
+
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
+    monkeypatch.setattr(
+        supplier_purchase_read,
+        "read",
+        AsyncMock(side_effect=AssertionError("Live fallback must not run when warehouse is ready")),
+    )
+    monkeypatch.setattr(
+        query_orchestrator,
+        "execute_semantic_query",
+        AsyncMock(
+            return_value={
+                "warehouse_ready": True,
+                "needs_clarification": False,
+                "entity_resolutions": [],
+                "query": {
+                    "dataset": "purchase_items",
+                    "metrics": ["total_spend", "voucher_count"],
+                    "dimensions": ["party_name"],
+                    "filters": [],
+                    "order_by": "total_spend",
+                    "order_dir": "desc",
+                    "limit": 25,
+                },
+                "dimensions": ["party_name"],
+                "metrics": ["total_spend", "voucher_count"],
+                "rows": [{"party_name": "TimeNet", "total_spend": "326100.00", "voucher_count": "1"}],
+                "totals": {"total_spend": "326100.00", "voucher_count": "1"},
+                "watermark": {"last_synced_at": "2026-12-22T17:53:13+05:30", "last_voucher_alter_id": 38},
+            }
+        ),
+    )
+
+    res = await business_router.dispatch(
+        object(),
+        principal,
+        request,
+        object(),
+        decision,
+        {"company_id": "c1", "today_date": "2026-12-22"},
+    )
+    assert res["data_source"] == "warehouse_rls"
+    assert res["status"] == "completed"
+    assert "TimeNet" in res["response"]
+    assert "₹3,26,100" in res["response"]

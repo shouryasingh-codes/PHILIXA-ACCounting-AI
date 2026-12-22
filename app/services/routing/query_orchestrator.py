@@ -4,11 +4,13 @@ from __future__ import annotations
 import asyncio
 from decimal import Decimal
 import json
+import logging
 import os
 from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.ai import groq_gateway
 from app.ai.provider import GroqProvider, _post_json
@@ -28,6 +30,9 @@ from app.services.tally.semantic_query import (
     resolve_query_dates,
 )
 from app.services.tally.supplier_purchase_read import _fmt_inr
+
+logger = logging.getLogger(__name__)
+_UNSET = object()
 
 ANALYTICS_SYSTEM = """Compile CURRENT Tally accounting question into SemanticQuery JSON (or QueryPatch if follow-up to prior_query). Never write SQL or compute calendar dates.
 Datasets & rules:
@@ -492,6 +497,7 @@ async def run_analytics_query(
     context: dict[str, Any],
     analytics_spec: AnalyticsSpec | None = None,
     report_dates: list[dict[str, Any]] | None = None,
+    fallback_ranking: Any = _UNSET,
 ) -> dict[str, Any]:
     """Authorize company, compile SemanticQuery, query RLS warehouse (or fallback cleanly)."""
     company = await drafts.company_for(db, principal, company_id)
@@ -526,12 +532,16 @@ async def run_analytics_query(
             "can_resume": False,
         }
 
-    exec_result = await execute_semantic_query(
-        principal.organization_id,
-        company.id,
-        planned_query,
-        today_date=today_date,
-    )
+    try:
+        exec_result = await execute_semantic_query(
+            principal.organization_id,
+            company.id,
+            planned_query,
+            today_date=today_date,
+        )
+    except (OSError, SQLAlchemyError) as exc:
+        logger.warning("Warehouse semantic query unavailable, falling back: %s", type(exc).__name__)
+        exec_result = {"warehouse_ready": False, "reason": "warehouse_unavailable"}
 
     if not exec_result.get("warehouse_ready"):
         warehouse_only_dims = {"gst_rate", "hsn_code", "month", "parent_group", "ledger_group", "bill_ref"}
@@ -542,7 +552,7 @@ async def run_analytics_query(
 
             party = next((f.value for f in planned_query.filters if f.field == "party_name" and f.op == "eq"), None)
             item = next((f.value for f in planned_query.filters if f.field == "item_name" and f.op == "eq"), None)
-            ranking = _fallback_purchase_ranking(planned_query)
+            ranking = _fallback_purchase_ranking(planned_query) if fallback_ranking is _UNSET else fallback_ranking
             fallback = await history_read(
                 db,
                 principal,

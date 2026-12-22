@@ -421,6 +421,72 @@ async def _dispatch_report_read(db, principal, decision, context):
     return payload
 
 
+def _purchase_history_analytics_spec(decision):
+    from app.services.routing.intent_router import AnalyticsSpec
+
+    parties = [decision.party_name] if decision.party_name else []
+    items = [decision.item_name] if decision.item_name else []
+    if decision.ranking == 'latest':
+        return AnalyticsSpec(
+            op='query',
+            dataset='purchase_items',
+            metrics=['total_amount', 'total_qty'],
+            dimensions=['voucher_date', 'party_name', 'item_name'],
+            parties=parties,
+            items=items,
+            order_by='voucher_date',
+            order_dir='desc',
+            limit=25 if (parties or items) else 5,
+        )
+    if decision.ranking == 'top_supplier':
+        return AnalyticsSpec(
+            op='query',
+            dataset='purchase_items',
+            metrics=['total_spend', 'total_qty', 'voucher_count'] if items else ['total_spend', 'voucher_count'],
+            dimensions=['party_name'],
+            parties=parties,
+            items=items,
+            order_by='total_spend',
+            order_dir='desc',
+            limit=25,
+        )
+    if decision.ranking == 'top_spend':
+        return AnalyticsSpec(
+            op='query',
+            dataset='purchase_items',
+            metrics=['total_spend', 'total_qty'],
+            dimensions=['item_name', 'party_name'],
+            parties=parties,
+            items=items,
+            order_by='total_spend',
+            order_dir='desc',
+            limit=25,
+        )
+    if decision.ranking == 'top_qty':
+        return AnalyticsSpec(
+            op='query',
+            dataset='purchase_items',
+            metrics=['total_qty', 'total_spend'],
+            dimensions=['item_name', 'party_name'],
+            parties=parties,
+            items=items,
+            order_by='total_qty',
+            order_dir='desc',
+            limit=25,
+        )
+    return AnalyticsSpec(
+        op='query',
+        dataset='purchase_items',
+        metrics=['total_qty', 'total_spend'],
+        dimensions=['party_name', 'item_name'],
+        parties=parties,
+        items=items,
+        order_by='total_spend',
+        order_dir='desc',
+        limit=25,
+    )
+
+
 async def dispatch(db,principal,request,row,decision,context):
     from app.services.routing.business_help import reply
     if decision.handler=='direct_reply':
@@ -446,40 +512,13 @@ async def dispatch(db,principal,request,row,decision,context):
                 report_dates=[d.model_dump() for d in decision.report_dates],
             )
         if decision.intent=='purchase_history_read':
-            if decision.ranking=='latest':
-                from app.services.routing.intent_router import AnalyticsSpec
-                from app.services.routing.query_orchestrator import run_analytics_query
-                return await run_analytics_query(
-                    db, principal, context['company_id'], request.text, context=context,
-                    analytics_spec=AnalyticsSpec(
-                        op='query', dataset='purchase_items',
-                        metrics=['total_amount', 'total_qty'],
-                        dimensions=['voucher_date', 'party_name', 'item_name'],
-                        parties=[decision.party_name] if decision.party_name else [],
-                        items=[decision.item_name] if decision.item_name else [],
-                        order_by='voucher_date', order_dir='desc',
-                        limit=25 if (decision.party_name or decision.item_name) else 5,
-                    ),
-                    report_dates=[d.model_dump() for d in decision.report_dates],
-                )
-            from app.services.tally.supplier_purchase_read import read as history_read
-            party_arg = decision.party_name
-            if party_arg:
-                try:
-                    from app.services.tally.semantic_query import resolve_ledger_fuzzy
-                    f_res = await resolve_ledger_fuzzy(principal.organization_id, context['company_id'], party_arg)
-                    if not f_res.get('ambiguous') and f_res.get('matched'):
-                        party_arg = f_res['matched']['name']
-                except Exception:
-                    pass
-            dates={d.field:d.value for d in decision.report_dates}
-            result=await history_read(db,principal,context['company_id'],party_arg,
-                item_name=decision.item_name,
-                from_date=dates.get('from_date'),to_date=dates.get('to_date') or dates.get('as_of'),
-                ranking=decision.ranking)
-            return {**result,
-                'status':result.get('status') or ('needs_input' if result.get('needs_clarification') or result.get('unavailable') else 'completed'),
-                'response_kind':result.get('response_kind') or 'domain_read','can_resume':False}
+            from app.services.routing.query_orchestrator import run_analytics_query
+            return await run_analytics_query(
+                db, principal, context['company_id'], request.text, context=context,
+                analytics_spec=_purchase_history_analytics_spec(decision),
+                report_dates=[d.model_dump() for d in decision.report_dates],
+                fallback_ranking=decision.ranking,
+            )
         if decision.intent=='supplier_read':
             from app.services.tally.tally_suppliers import read_suppliers
             from app.services.routing.business_command_service import ParsedCommand

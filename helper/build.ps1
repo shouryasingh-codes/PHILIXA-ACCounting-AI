@@ -21,7 +21,11 @@ $runtimeDataJson = & $pythonPath -m helper.build_evidence --runtime-data
 if ($LASTEXITCODE -ne 0) { throw 'Required SSL runtime resource unavailable' }
 $runtimeData = @($runtimeDataJson | ConvertFrom-Json)
 $runtimeOptions = @()
-foreach ($entry in $runtimeData) { $runtimeOptions += @('--add-data', "$($entry.source);$($entry.destination)") }
+foreach ($entry in $runtimeData) {
+    if ($entry -and $entry.source -and $entry.destination) {
+        $runtimeOptions += @('--add-data', "$($entry.source);$($entry.destination)")
+    }
+}
 $packageName = "PhilixaTallyConnectorSetup-$connectorVersion"
 $candidateDir = Join-Path $projectRoot 'data\connector-candidates'
 $mcpOptions = @('--add-data', "$projectRoot\app\services\tally\tally_mcp_registry.json;app\services\tally")

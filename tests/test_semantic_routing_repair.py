@@ -263,7 +263,7 @@ def test_fast_route_preserves_legitimate_typed_controls_greetings_and_defers_sto
 
 
 def test_intent_router_version_and_master_creation_schema_contract():
-    assert intent_router.VERSION == "intent-router-v3.11"
+    assert intent_router.VERSION == "intent-router-v3.12"
 
     ok_continue = RouteDecision(
         intent="master_creation",

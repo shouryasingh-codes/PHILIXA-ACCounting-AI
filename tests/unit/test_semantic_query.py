@@ -667,3 +667,114 @@ async def test_dispatch_purchase_history_top_supplier_uses_warehouse_first(monke
     assert res["status"] == "completed"
     assert "TimeNet" in res["response"]
     assert "₹3,26,100" in res["response"]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_report_read_item_wise_sales_uses_warehouse_first(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.purchase import purchase_draft_service as drafts
+    from app.services.routing import business_router
+    from app.services.routing.intent_router import RouteDecision
+    from app.services.tally import semantic_query, tally_mcp_service
+
+    company = SimpleNamespace(id="c1", name="Philixa Test")
+    principal = SimpleNamespace(organization_id="org-1", user_id="u1")
+    decision = RouteDecision(
+        intent="report_read",
+        relation="standalone",
+        handler="domain_read",
+        report="get_sales_register",
+        detail_level="item_wise",
+        reason="test",
+    )
+
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
+    monkeypatch.setattr(
+        tally_mcp_service,
+        "read_report",
+        AsyncMock(side_effect=AssertionError("MCP must not be called when warehouse is ready")),
+    )
+    exec_mock = AsyncMock(
+        return_value={
+            "warehouse_ready": True,
+            "needs_clarification": False,
+            "entity_resolutions": [],
+            "query": {
+                "dataset": "sales_items",
+                "metrics": ["total_qty", "total_sales"],
+                "dimensions": ["item_name", "unit"],
+                "filters": [],
+                "order_by": "total_sales",
+                "order_dir": "desc",
+                "limit": 25,
+            },
+            "dimensions": ["item_name", "unit"],
+            "metrics": ["total_qty", "total_sales"],
+            "rows": [{"item_name": "Cement", "unit": "bags", "total_qty": "10.0000", "total_sales": "4500.00"}],
+            "totals": {"total_qty": "10.0000", "total_sales": "4500.00"},
+            "watermark": {"last_synced_at": "2026-12-22T18:00:00+05:30", "last_voucher_alter_id": 38},
+        }
+    )
+    monkeypatch.setattr(semantic_query, "execute_semantic_query", exec_mock)
+
+    res = await business_router._dispatch_report_read(
+        object(),
+        principal,
+        decision,
+        {"company_id": "c1", "company_name": "Philixa Test", "today_date": "2026-12-22"},
+    )
+    assert res["data_source"] == "warehouse_rls"
+    assert res["status"] == "completed"
+    assert "Cement" in res["response"]
+    assert "₹4,500" in res["response"]
+    assert "available nahi hai" not in res["response"]
+
+
+@pytest.mark.asyncio
+async def test_dispatch_report_read_item_wise_sales_falls_back_to_mcp(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.routing import business_router
+    from app.services.routing.intent_router import RouteDecision
+    from app.services.tally import semantic_query, tally_mcp_service
+
+    principal = SimpleNamespace(organization_id="org-1", user_id="u1")
+    decision = RouteDecision(
+        intent="report_read",
+        relation="standalone",
+        handler="domain_read",
+        report="get_sales_register",
+        detail_level="item_wise",
+        reason="test",
+    )
+
+    mcp_mock = AsyncMock(
+        return_value={
+            "capability": "unavailable",
+            "response": "MCP report unavailable; no live result verified.",
+        }
+    )
+    monkeypatch.setattr(tally_mcp_service, "read_report", mcp_mock)
+
+    for side_effect in (OSError("db down"), None):
+        if side_effect is not None:
+            monkeypatch.setattr(semantic_query, "execute_semantic_query", AsyncMock(side_effect=side_effect))
+        else:
+            monkeypatch.setattr(
+                semantic_query,
+                "execute_semantic_query",
+                AsyncMock(return_value={"warehouse_ready": False, "reason": "not_synced"}),
+            )
+        res = await business_router._dispatch_report_read(
+            object(),
+            principal,
+            decision,
+            {"company_id": "1" * 32, "company_name": "Philixa Test", "today_date": "2026-12-22"},
+        )
+        assert res["detail_limitation"] == "item_wise_sales_unavailable"
+        assert res["data_source"] == "unavailable"
+        assert res["status"] == "needs_input"
+    assert mcp_mock.await_count == 2

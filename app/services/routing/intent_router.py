@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.services.purchase.purchase_message import Mention, MessageFields, grounded
 
-VERSION = 'intent-router-v3.11'
+VERSION = 'intent-router-v3.12'
 
 
 class TimePeriod(BaseModel):

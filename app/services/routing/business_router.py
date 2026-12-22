@@ -218,6 +218,52 @@ async def assert_fresh(db,principal,request,context,check_task=True,*,lock_conve
 
 
 async def _dispatch_report_read(db, principal, decision, context):
+    if decision.report == 'get_sales_register' and decision.detail_level == 'item_wise':
+        from sqlalchemy.exc import SQLAlchemyError
+        from app.services.routing.intent_router import AnalyticsSpec
+        from app.services.routing.query_orchestrator import _format_analytics_response, compile_analytics_spec
+        from app.services.tally.semantic_query import SemanticQuery, execute_semantic_query
+
+        sales_spec = AnalyticsSpec(
+            op='query',
+            dataset='sales_items',
+            metrics=['total_qty', 'total_sales'],
+            dimensions=['item_name'],
+            parties=[decision.party_name] if decision.party_name else [],
+            order_by='total_sales',
+            order_dir='desc',
+            limit=25,
+        )
+        planned = compile_analytics_spec(
+            sales_spec,
+            report_dates=[d.model_dump() for d in decision.report_dates],
+        )
+        try:
+            exec_res = await execute_semantic_query(
+                principal.organization_id,
+                context['company_id'],
+                planned,
+                today_date=context.get('today_date'),
+            )
+        except (OSError, SQLAlchemyError):
+            exec_res = {'warehouse_ready': False}
+        if exec_res.get('warehouse_ready') and not exec_res.get('needs_clarification'):
+            company = await drafts.company_for(db, principal, context['company_id'])
+            resolved_query = SemanticQuery.model_validate(exec_res['query'])
+            headline, report_payload = _format_analytics_response(company.name, resolved_query, exec_res)
+            return {
+                'response': headline,
+                'analytics_report': report_payload,
+                'semantic_query': exec_res['query'],
+                'period': {
+                    'from_date': resolved_query.from_date,
+                    'to_date': resolved_query.to_date,
+                },
+                'data_source': 'warehouse_rls',
+                'status': 'completed',
+                'response_kind': 'domain_read',
+                'can_resume': False,
+            }
     from datetime import date as _date
     from app.services.tally.tally_mcp import CONTRACTS
     from app.services.tally.tally_mcp_service import read_report

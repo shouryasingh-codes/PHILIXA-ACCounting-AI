@@ -22,7 +22,8 @@ def collect(destination):
                 if source.is_file():
                     target=folder/(str(len(copied))+'-'+source.name)
                     shutil.copyfile(source,target); copied.append(target.name)
-        (folder/'METADATA.txt').write_text(str(dist.metadata),encoding='utf-8')
+        raw_meta = dist.read_text('METADATA') or dist.read_text('PKG-INFO') or '\n'.join(f'{k}: {v}' for k, v in dist.metadata.items())
+        (folder/'METADATA.txt').write_text(raw_meta,encoding='utf-8')
         records.append({'name':name,'version':dist.version,'licences':copied})
     python_license=Path(sys.base_prefix)/'LICENSE.txt'
     if not python_license.is_file():

@@ -195,7 +195,7 @@ async def check_setup(principal: CurrentPrincipal, db: AsyncSession = Depends(ge
             permitted={c.id for c in await resolve_scope(db,principal,SimpleNamespace(company_id=None,company_query=None))}
             if row.id not in permitted:raise HTTPException(403,'Company permission changed')
             redis=await get_redis_client()
-            try:await redis.set(live_key(device,row.identity),datetime.now(timezone.utc).isoformat(),ex=90)
+            try:await redis.set(live_key(device,row.identity),datetime.now(timezone.utc).isoformat(),ex=900)
             finally:await redis.aclose()
     return await helper_status(principal,db)
 

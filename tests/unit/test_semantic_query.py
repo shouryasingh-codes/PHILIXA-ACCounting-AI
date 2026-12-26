@@ -778,3 +778,209 @@ async def test_dispatch_report_read_item_wise_sales_falls_back_to_mcp(monkeypatc
         assert res["data_source"] == "unavailable"
         assert res["status"] == "needs_input"
     assert mcp_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_dispatch_supplier_read_uses_warehouse_first_and_falls_back(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.purchase import purchase_draft_service as drafts
+    from app.services.routing import business_router
+    from app.services.routing.intent_router import RouteDecision
+    from app.services.tally import semantic_query, tally_suppliers
+
+    company = SimpleNamespace(id="1" * 32, name="Philixa Test")
+    principal = SimpleNamespace(organization_id="org-1", user_id="u1")
+    request = SimpleNamespace(text="hamare suppliers kaun hain")
+    decision = RouteDecision(
+        intent="supplier_read",
+        relation="standalone",
+        handler="domain_read",
+        reason="test",
+    )
+
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
+    monkeypatch.setattr(
+        tally_suppliers,
+        "read_suppliers",
+        AsyncMock(side_effect=AssertionError("Live supplier read must not run when warehouse is ready")),
+    )
+    monkeypatch.setattr(
+        semantic_query,
+        "execute_semantic_query",
+        AsyncMock(
+            return_value={
+                "warehouse_ready": True,
+                "needs_clarification": False,
+                "entity_resolutions": [],
+                "query": {
+                    "dataset": "ledger_balances",
+                    "metrics": ["closing_balance"],
+                    "dimensions": ["party_name", "parent_group", "gstin", "state"],
+                    "filters": [{"field": "is_supplier", "op": "eq", "value": "true"}],
+                    "order_by": "party_name",
+                    "order_dir": "asc",
+                    "limit": 100,
+                },
+                "dimensions": ["party_name", "parent_group", "gstin", "state"],
+                "metrics": ["closing_balance"],
+                "rows": [
+                    {"party_name": "Sharma Traders", "parent_group": "Sundry Creditors", "gstin": None, "state": "UP", "closing_balance": "8750.00"},
+                    {"party_name": "TimeNet", "parent_group": "Sundry Creditors", "gstin": "32AACCT0612L1ZP", "state": None, "closing_balance": "384798.00"},
+                ],
+                "totals": {"closing_balance": "393548.00"},
+                "watermark": {"last_synced_at": "2026-12-26T18:00:00+05:30", "last_voucher_alter_id": 38},
+            }
+        ),
+    )
+
+    res = await business_router.dispatch(
+        object(),
+        principal,
+        request,
+        object(),
+        decision,
+        {"company_id": "1" * 32, "today_date": "2026-12-26"},
+    )
+    assert res["data_source"] == "warehouse_rls"
+    assert res["status"] == "completed"
+    assert "2 suppliers" in res["response"]
+    assert res["analytics_report"]["total_rows"] == 2
+
+    # Verify fallback when warehouse raises OSError or is not synced
+    fallback_mock = AsyncMock(return_value={"response": "Tally live suppliers", "tally_choices": []})
+    monkeypatch.setattr(tally_suppliers, "read_suppliers", fallback_mock)
+    for err in (OSError("db down"), None):
+        if err is not None:
+            monkeypatch.setattr(semantic_query, "execute_semantic_query", AsyncMock(side_effect=err))
+        else:
+            monkeypatch.setattr(
+                semantic_query,
+                "execute_semantic_query",
+                AsyncMock(return_value={"warehouse_ready": False, "reason": "not_synced"}),
+            )
+        fb = await business_router.dispatch(
+            object(),
+            principal,
+            request,
+            object(),
+            decision,
+            {"company_id": "1" * 32, "today_date": "2026-12-26"},
+        )
+        assert fb["response"] == "Tally live suppliers"
+    assert fallback_mock.await_count == 2
+
+
+def test_compile_semantic_query_qty_tie_breaker_uses_spend():
+    q = SemanticQuery(
+        dataset="purchase_items",
+        metrics=["total_qty", "total_spend"],
+        dimensions=["item_name"],
+        order_by="total_qty",
+        order_dir="desc",
+        limit=10,
+    )
+    sql, _, _, _ = compile_semantic_query(q)
+    assert "ORDER BY met_total_qty DESC NULLS LAST, met_total_spend DESC NULLS LAST" in sql
+
+
+def test_format_analytics_response_gst_rate_headline_includes_percent():
+    from app.services.routing.query_orchestrator import _format_analytics_response
+
+    q = SemanticQuery(
+        dataset="stock_balances",
+        metrics=["closing_value", "closing_qty"],
+        dimensions=["item_name", "hsn_code", "gst_rate"],
+        filters=[SemanticFilter(field="item_name", op="eq", value="Philixa GST TEST Goods18")],
+        order_by="closing_value",
+        order_dir="desc",
+        limit=5,
+    )
+    headline, _ = _format_analytics_response(
+        "Philixa Test",
+        q,
+        {
+            "rows": [{"item_name": "Philixa GST TEST Goods18", "hsn_code": "2523", "gst_rate": "18", "closing_value": "13065.00", "closing_qty": "145.0000"}],
+            "dimensions": ["item_name", "hsn_code", "gst_rate"],
+            "metrics": ["closing_value", "closing_qty"],
+            "totals": {},
+            "watermark": {"last_synced_at": "2026-12-26T18:00:00+05:30", "last_voucher_alter_id": 38},
+        },
+    )
+    assert "HSN: **2523**" in headline
+    assert "GST Rate: **18%**" in headline
+
+
+def test_stock_summary_mcp_report_formats_negative_closing_value_as_inr():
+    import json
+    from app.services.tally import tally_mcp_reports
+
+    payload = {
+        "rows": [
+            {"NAME": "LED Monitor", "CLOSINGBALANCE": "12 Nos", "CLOSINGVALUE": "-91200"},
+            {"NAME": "Processor", "CLOSINGBALANCE": "12 Nos", "CLOSINGVALUE": "-119400.50"},
+            {"NAME": "BlankItem", "CLOSINGBALANCE": "0 Nos", "CLOSINGVALUE": ""},
+        ]
+    }
+    res = tally_mcp_reports.display(
+        {"content": [{"type": "text", "text": json.dumps(payload)}]},
+        "get_stock_summary",
+    )
+    val_col = res["columns"].index("CLOSINGVALUE")
+    assert res["rows"][0][val_col] == "₹91,200"
+    assert res["rows"][1][val_col] == "₹1,19,400.50"
+    assert res["rows"][2][val_col] == ""
+    assert "positive asset magnitude" in (res["note"] or "")
+
+
+@pytest.mark.asyncio
+async def test_sync_tick_skips_periodic_snapshot_when_tally_closed(monkeypatch):
+    import json
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.database import session as db_session
+    from app.services.tally import tally_sync
+
+    tally_sync._SNAPSHOT_COOLDOWN_UNTIL.clear()
+    company = SimpleNamespace(id="c-closed", enabled=True, device_id="dev-1", refresh_requested=False)
+
+    class _FakeDB:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def scalars(self, stmt):
+            return SimpleNamespace(all=lambda: ["c-closed"])
+        async def get(self, model, ident, populate_existing=False):
+            if model is tally_sync.TallyReadCompany:
+                return company
+            return None
+        async def rollback(self): pass
+        async def commit(self): pass
+
+    @asynccontextmanager
+    async def _fake_lock(_cid):
+        yield True
+
+    fake_redis = SimpleNamespace(
+        exists=AsyncMock(return_value=1),
+        get=AsyncMock(return_value=json.dumps({"tally_state": "closed"})),
+        aclose=AsyncMock(),
+    )
+    capture_mock = AsyncMock(side_effect=AssertionError("capture_snapshot must not run when Tally is closed"))
+    monkeypatch.setattr(db_session, "AsyncSessionLocal", lambda: _FakeDB())
+    monkeypatch.setattr(tally_sync, "company_lock", _fake_lock)
+    monkeypatch.setattr(tally_sync, "capture_snapshot", capture_mock)
+    monkeypatch.setattr("app.core.redis.get_redis_client", AsyncMock(return_value=fake_redis))
+
+    # Avoid real scalars returning actions list by patching DB scalars per call
+    call_n = {"i": 0}
+    orig_scalars = _FakeDB.scalars
+    async def _seq_scalars(self, stmt):
+        call_n["i"] += 1
+        return SimpleNamespace(all=lambda: ["c-closed"] if call_n["i"] == 1 else [])
+    _FakeDB.scalars = _seq_scalars
+
+    await tally_sync.sync_tick({})
+    capture_mock.assert_not_called()

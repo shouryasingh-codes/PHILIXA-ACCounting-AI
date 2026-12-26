@@ -55,14 +55,19 @@
     syncSetupButtonLabel();
     document.getElementById('tallyVerifySetup').hidden=!data.paired || !data.online;
   }
-  async function verifySetup(id=generation) {
+  async function verifySetup(id=generation,manual=false) {
     if(verifyBusy)return;
     verifyBusy=true;lastVerify=Date.now();
-    try {const data=await api('/setup/check','POST',{});if(id===generation)paintStatus(data);}
+    const btn=document.getElementById('tallyVerifySetup');
+    if(manual){btn.disabled=true;readStatus.textContent='Live Tally connection check ho raha hai…';}
+    try {
+      const data=await api('/setup/check','POST',{});
+      if(id===generation){paintStatus(data);if(manual)readStatus.textContent+=' · Live check verified ('+new Date().toLocaleTimeString()+').';}
+    }
     catch(error){if(id===generation)readStatus.textContent='Live check incomplete: '+error.message;}
-    finally{verifyBusy=false;}
+    finally{verifyBusy=false;if(manual)btn.disabled=false;}
   }
-  document.getElementById('tallyVerifySetup').addEventListener('click',()=>verifySetup());
+  document.getElementById('tallyVerifySetup').addEventListener('click',()=>verifySetup(generation,true));
   async function refreshConnectionBadge() {
     if(pollBusy || document.hidden || !document.getElementById('authModal').classList.contains('hidden'))return;
     pollBusy=true;const id=generation;
@@ -349,12 +354,13 @@
       const panel=document.createElement('div');panel.className='business-report';
       const period=isAnalytics?(report.period||''):(report.arguments?.from&&report.arguments?.to?`${report.arguments.from} to ${report.arguments.to}`:'');
       const info=document.createElement('p');info.className='business-report-meta';
+      const fmtRows=n=>n===1?'1 row':`${n} rows`;
       if(isAnalytics){
         const syncedLabel=report.synced_at?new Date(report.synced_at).toLocaleString():'synced';
         const alterLabel=report.alter_id!=null?` · AlterID #${report.alter_id}`:'';
-        info.textContent=`${report.company} · Warehouse (${syncedLabel}${alterLabel}) · ${report.total_rows} rows`;
+        info.textContent=`${report.company} · Warehouse (${syncedLabel}${alterLabel}) · ${fmtRows(report.total_rows)}`;
       }else{
-        info.textContent=`${report.company} · Live read ${new Date(report.read_at).toLocaleString()} · ${report.total_rows} rows`;
+        info.textContent=`${report.company} · Live read ${new Date(report.read_at).toLocaleString()} · ${fmtRows(report.total_rows)}`;
       }
       panel.append(info);
       const titleEl=document.createElement('p');titleEl.className='business-report-title';titleEl.textContent=report.title;panel.append(titleEl);
@@ -382,9 +388,9 @@
         body.replaceChildren();
         matches.slice(0,200).forEach(row=>{const tr=document.createElement('tr');row.forEach(v=>{const td=document.createElement('td');td.textContent=v;tr.append(td);});body.append(tr);});
         if(isAnalytics){
-          count.textContent=matches.length?`Showing ${Math.min(matches.length,200)} of ${matches.length} rows.`:'No matching rows.';
+          count.textContent=matches.length?`Showing ${Math.min(matches.length,200)} of ${fmtRows(matches.length)}.`:'No matching rows.';
         }else{
-          count.textContent=`Showing ${Math.min(matches.length,200)} of ${matches.length} matching rows.${report.truncated?' Report limited to 2000 rows; choose a narrower date range.':''}`;
+          count.textContent=`Showing ${Math.min(matches.length,200)} of ${matches.length} matching ${matches.length===1?'row':'rows'}.${report.truncated?' Report limited to 2000 rows; choose a narrower date range.':''}`;
         }
       };
       if(searchInput)searchInput.addEventListener('input',draw);

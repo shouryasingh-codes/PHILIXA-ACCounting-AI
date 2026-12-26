@@ -1,8 +1,10 @@
 """PostgreSQL-authoritative snapshots and purchase outbox."""
+import asyncio
 import hashlib
 import json
 import logging
 import secrets
+import time
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -17,6 +19,31 @@ from app.services.tally.tally_sync_protocol import deserialize_catalog, fingerpr
 
 logger = logging.getLogger(__name__)
 ACTIVE = ('queued','submitting','verification_pending')
+_SNAPSHOT_COOLDOWN_UNTIL: dict[str, float] = {}
+
+
+async def _device_snapshot_ready(device_id: str | None) -> bool:
+    if not device_id:
+        return True
+    try:
+        from app.core.redis import get_redis_client
+
+        redis = await get_redis_client()
+        try:
+            if not await redis.exists('tally:online:' + device_id):
+                return False
+            raw = await redis.get('tally:diagnostics:' + device_id)
+        finally:
+            await redis.aclose()
+        if raw:
+            diag = json.loads(raw)
+            if isinstance(diag, dict) and diag.get('tally_state') != 'available':
+                return False
+    except Exception:
+        return True
+    return True
+
+
 def uncertain(action):
     return action.status in ('submitting','verification_pending') or bool((action.result or {}).get('uncertain'))
 def now(): return datetime.now(timezone.utc)
@@ -550,6 +577,17 @@ async def sync_tick(ctx):
                 unresolved=any(uncertain(a) for a in review)
                 snapshot=await db.get(TallySnapshot,company.id)
                 if not unresolved and (company.refresh_requested or not snapshot or snapshot.collected_at<now()-timedelta(minutes=5)):
+                    if not company.refresh_requested:
+                        if time.monotonic() < _SNAPSHOT_COOLDOWN_UNTIL.get(company.id, 0.0):
+                            continue
+                        if not await _device_snapshot_ready(company.device_id):
+                            continue
                     try:
-                        data=await capture_snapshot(db,company);await publish_snapshot(db,company,data);await db.commit()
-                    except TallyError:await db.rollback()
+                        async with asyncio.timeout(15):
+                            data=await capture_snapshot(db,company)
+                        await publish_snapshot(db,company,data)
+                        await db.commit()
+                        _SNAPSHOT_COOLDOWN_UNTIL.pop(company.id, None)
+                    except (TallyError, TimeoutError):
+                        await db.rollback()
+                        _SNAPSHOT_COOLDOWN_UNTIL[company.id] = time.monotonic() + 60.0

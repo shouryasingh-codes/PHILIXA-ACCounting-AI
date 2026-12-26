@@ -140,7 +140,28 @@ def display(result, tool):
     if flattened:
         non_empty=[c for c in columns if any(str(row.get(c,'')).strip()!='' for row in flattened)]
         columns=non_empty or columns[:1]
+    note=payload.get('note') if isinstance(payload,dict) else None
+    out_rows=[[row.get(c,'') for c in columns] for row in flattened]
+    if tool=='get_stock_summary' and columns and out_rows:
+        from app.services.tally.supplier_purchase_read import _fmt_inr
+        val_indices=[i for i,c in enumerate(columns) if c.upper().replace(' ','') in ('CLOSINGVALUE','OPENINGVALUE') or 'CLOSINGVALUE' in c.upper() or 'OPENINGVALUE' in c.upper()]
+        normalized_negative=False
+        for r in out_rows:
+            for idx in val_indices:
+                raw=str(r[idx] or '').strip()
+                if re.fullmatch(r'-?\d+(?:\.\d+)?',raw):
+                    try:
+                        dec=Decimal(raw)
+                    except InvalidOperation:
+                        continue
+                    if dec<0:
+                        normalized_negative=True
+                        dec=dec.copy_abs()
+                    r[idx]=f'₹{_fmt_inr(dec)}'
+        if normalized_negative:
+            mag_note='Stock closing/opening values are displayed in INR (positive asset magnitude).'
+            note=f'{note} {mag_note}'.strip() if note else mag_note
     return {'title':LABELS[tool], 'columns':columns,
-            'rows':[[row.get(c,'') for c in columns] for row in flattened],
+            'rows':out_rows,
             'total_rows':len(rows), 'truncated':len(rows)>2000,
-            'note':payload.get('note') if isinstance(payload,dict) else None}
+            'note':note}

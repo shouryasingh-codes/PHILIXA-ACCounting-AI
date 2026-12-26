@@ -24,5 +24,5 @@ class WorkerSettings:
     redis_settings=RedisSettings.from_dsn(get_settings().redis_url)
     on_startup=startup
     on_shutdown=shutdown
-    max_jobs=1
+    max_jobs=3
     job_timeout=600

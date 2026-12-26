@@ -612,6 +612,11 @@ def compile_semantic_query(
     order_clause = f"ORDER BY {order_alias} {order_dir} NULLS LAST"
     if order_key == "voucher_date" and spec["date_col"] is not None:
         order_clause += f", MAX(v.alter_id) {order_dir}"
+    elif order_key in QTY_METRICS:
+        for tie_m in ("total_spend", "total_sales", "total_amount", "closing_value"):
+            if tie_m in valid_order_aliases and tie_m != order_key:
+                order_clause += f", {valid_order_aliases[tie_m]} {order_dir} NULLS LAST"
+                break
     sql_lines.append(order_clause)
     sql_lines.append("LIMIT :limit_n")
 

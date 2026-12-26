@@ -320,7 +320,7 @@ def _format_analytics_response(
             )
             for r in rows:
                 lbl = r.get("party_name") or r.get("item_name") or flt_label or "Record"
-                attrs = [f"{_DIM_LABELS.get(d, d)}: **{r.get(d) or 'N/A'}**" for d in dims if d in meta_dims]
+                attrs = [f"{_DIM_LABELS.get(d, d)}: **{_format_cell(d, r.get(d), False)}**" for d in dims if d in meta_dims]
                 item_summaries.append(f"**{lbl}** (" + ", ".join(attrs) + ")")
             headline = f"**{company_name}** — {match_prefix}" + " | ".join(item_summaries) + "."
         else:

@@ -533,6 +533,82 @@ def _purchase_history_analytics_spec(decision):
     )
 
 
+async def _try_warehouse_supplier_read(db, principal, decision, context):
+    from sqlalchemy.exc import SQLAlchemyError
+    from app.services.routing.intent_router import AnalyticsSpec
+    from app.services.routing.query_orchestrator import _format_analytics_response, compile_analytics_spec
+    from app.services.tally.semantic_query import SemanticQuery, execute_semantic_query
+
+    parties = [decision.party_name] if decision.party_name else []
+    if decision.item_name:
+        spec = AnalyticsSpec(
+            op='query',
+            dataset='purchase_items',
+            metrics=['total_qty', 'total_spend'],
+            dimensions=['party_name', 'item_name'],
+            parties=parties,
+            items=[decision.item_name],
+            order_by='total_spend',
+            order_dir='desc',
+            limit=25,
+        )
+    else:
+        spec = AnalyticsSpec(
+            op='query',
+            dataset='ledger_balances',
+            metrics=['closing_balance'],
+            dimensions=['party_name', 'parent_group', 'gstin', 'state'],
+            parties=parties,
+            party_role='supplier',
+            order_by='party_name',
+            order_dir='asc',
+            limit=100,
+        )
+    planned = compile_analytics_spec(spec)
+    try:
+        exec_res = await execute_semantic_query(
+            principal.organization_id,
+            context['company_id'],
+            planned,
+            today_date=context.get('today_date'),
+        )
+    except (OSError, SQLAlchemyError):
+        return None
+    if not exec_res.get('warehouse_ready'):
+        return None
+    if exec_res.get('needs_clarification'):
+        field_label = 'supplier/party' if exec_res.get('field') == 'party_name' else 'item'
+        candidates = exec_res.get('candidates') or []
+        return {
+            'response': f"**{exec_res.get('query')}** se milte hue ek se zyada {field_label} mile. Kripya sahi option chunein:",
+            'tally_choices': [{'name': c, 'command': {'text': f'{c} supplier details dikhao'}} for c in candidates],
+            'needs_clarification': True,
+            'status': 'needs_input',
+            'response_kind': 'domain_read',
+            'can_resume': False,
+        }
+    company = await drafts.company_for(db, principal, context['company_id'])
+    resolved_query = SemanticQuery.model_validate(exec_res['query'])
+    headline, report_payload = _format_analytics_response(company.name, resolved_query, exec_res)
+    if not decision.party_name and not decision.item_name:
+        count = len(exec_res.get('rows') or [])
+        headline = (
+            f"**{company.name}** — Aapke paas kul **{count} suppliers** (Sundry Creditors) hain."
+            if count
+            else f"**{company.name}** mein koi supplier ledger nahi mila."
+        )
+    return {
+        'response': headline,
+        'analytics_report': report_payload,
+        'semantic_query': exec_res['query'],
+        'tally_choices': [],
+        'data_source': 'warehouse_rls',
+        'status': 'completed',
+        'response_kind': 'domain_read',
+        'can_resume': False,
+    }
+
+
 async def dispatch(db,principal,request,row,decision,context):
     from app.services.routing.business_help import reply
     if decision.handler=='direct_reply':
@@ -566,6 +642,9 @@ async def dispatch(db,principal,request,row,decision,context):
                 fallback_ranking=decision.ranking,
             )
         if decision.intent=='supplier_read':
+            wh_res = await _try_warehouse_supplier_read(db, principal, decision, context)
+            if wh_res is not None:
+                return wh_res
             from app.services.tally.tally_suppliers import read_suppliers
             from app.services.routing.business_command_service import ParsedCommand
             parsed = ParsedCommand(intent='supplier_read' if decision.party_name else 'supplier_list',

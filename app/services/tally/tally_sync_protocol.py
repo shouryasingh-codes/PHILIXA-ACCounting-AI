@@ -111,10 +111,10 @@ async def execute_sync(operation, *, company, identity, port=None, as_of=None, p
         from app.services.tally.tally_purchase_history import execute
         return await execute(connector,company,identity,payload,generation,page,journal_path)
     if operation=='alter_sync_delta':
-        from app.services.tally.tally_warehouse_sync import execute_alter_sync_delta
+        from app.services.tally.tally_alter_sync_codec import execute_alter_sync_delta
         return await execute_alter_sync_delta(connector,company,identity,payload,generation,page,journal_path)
     if operation=='alter_guid_reconcile':
-        from app.services.tally.tally_warehouse_sync import execute_alter_guid_reconcile
+        from app.services.tally.tally_alter_sync_codec import execute_alter_guid_reconcile
         return await execute_alter_guid_reconcile(connector,company,identity,payload,generation,page,journal_path)
     if operation.startswith('masters_'):
         from app.services.tally.tally_master_actions import execute

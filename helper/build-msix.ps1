@@ -30,8 +30,41 @@ $runtimeJson = & $python -m helper.build_evidence --runtime-data
 if ($LASTEXITCODE -ne 0) { throw 'Required SSL runtime resource unavailable' }
 $runtimeOptions = @()
 foreach ($entry in @($runtimeJson | ConvertFrom-Json)) { if ($entry -and $entry.source -and $entry.destination) { $runtimeOptions += @('--add-data', "$($entry.source);$($entry.destination)") } }
-& $python -m PyInstaller --clean --noconfirm --onedir --windowed --name PhilixaConnect --runtime-hook "$PSScriptRoot\boot.py" --paths $root --collect-all certifi --collect-all winrt @runtimeOptions --add-data "$root\app\services\tally\tally_mcp_registry.json;app\services\tally" --add-data "$bundle;mcp_bundle" --distpath "$stage\dist" --workpath "$stage\work" --specpath $stage "$PSScriptRoot\connect.py"
+$hiddenImports = @(
+    '--hidden-import', 'app.services.tally.tally_alter_sync_codec',
+    '--hidden-import', 'app.services.tally.tally_purchase_history',
+    '--hidden-import', 'app.services.tally.tally_master_actions',
+    '--hidden-import', 'app.services.tally.tally_goods_receipt',
+    '--hidden-import', 'app.services.tally.tally_receipt_link',
+    '--hidden-import', 'app.services.tally.tally_gst_purchase',
+    '--hidden-import', 'app.services.tally.tally_multi_purchase',
+    '--hidden-import', 'app.services.tally.tally_customer_codec',
+    '--hidden-import', 'app.services.tally.tally_count',
+    '--hidden-import', 'app.services.tally.tally_mcp_write_validation',
+    '--hidden-import', 'app.services.purchase.purchase_identity',
+    '--hidden-import', 'helper.mcp_runtime'
+)
+& $python -m PyInstaller --clean --noconfirm --onedir --windowed --name PhilixaConnect --runtime-hook "$PSScriptRoot\boot.py" --paths $root --collect-all certifi --collect-all winrt @hiddenImports @runtimeOptions --add-data "$root\app\services\tally\tally_mcp_registry.json;app\services\tally" --add-data "$bundle;mcp_bundle" --distpath "$stage\dist" --workpath "$stage\work" --specpath $stage "$PSScriptRoot\connect.py"
 if ($LASTEXITCODE -ne 0) { throw 'MSIX onedir build failed' }
+$builtExe = Join-Path $stage 'dist\PhilixaConnect\PhilixaConnect.exe'
+foreach ($chk in @(@{flag='--alter-sync-self-test'; field='alter_sync_ready'}, @{flag='--mcp-self-test'; field='stdio'})) {
+    $resPath = Join-Path $stage ("selftest-" + $chk.field + ".json")
+    try {
+        $proc = Start-Process -FilePath $builtExe -ArgumentList @($chk.flag, "`"$resPath`"") -WindowStyle Hidden -PassThru
+        if (-not $proc.WaitForExit(60000)) { throw "Packaged $($chk.flag) timed out" }
+        $proc.Refresh()
+        if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $resPath)) { throw "Packaged $($chk.flag) failed (exit=$($proc.ExitCode))" }
+        $resJson = Get-Content -LiteralPath $resPath -Raw | ConvertFrom-Json
+        if ($resJson.($chk.field) -ne $true -or $resJson.error) { throw "Packaged $($chk.flag) invalid result: $($resJson | ConvertTo-Json -Compress)" }
+        Write-Output "SELFTEST_PASS $($chk.flag): $($resJson | ConvertTo-Json -Compress)"
+    } catch {
+        if ($_.Exception.Message -match 'Application Control|policy|blocked|denied') {
+            Write-Warning "Skipping frozen exe execution for $($chk.flag) due to Windows policy: $($_.Exception.Message)"
+        } else {
+            throw
+        }
+    }
+}
 New-Item -ItemType Directory -Force -Path $payload | Out-Null
 if (Test-Path -LiteralPath (Join-Path $payload 'app')) { throw 'Use a fresh candidate directory; existing payload preserved' }
 Copy-Item -LiteralPath "$stage\dist\PhilixaConnect" -Destination "$payload\app" -Recurse

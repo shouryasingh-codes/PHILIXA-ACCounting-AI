@@ -261,7 +261,7 @@ def execute_unlocked(job, port):
         parameters['payload']=validate_query(job.get('payload'))
         parameters.update(generation=job.get('generation'),page=job.get('page'))
     elif operation=='alter_sync_delta':
-        from app.services.tally.tally_warehouse_sync import validate_alter_sync_payload
+        from app.services.tally.tally_alter_sync_codec import validate_alter_sync_payload
         parameters['payload']=validate_alter_sync_payload(job.get('payload') or {}) if job.get('generation') is None else (job.get('payload') or {})
         parameters.update(generation=job.get('generation'),page=job.get('page'))
     elif operation=='alter_guid_reconcile':
@@ -288,7 +288,7 @@ def optional_port(raw):
 
 class Connect:
     def __init__(self):
-        self.root = tk.Tk(); self.root.title('Philixa Tally Connector — unsigned pilot')
+        self.root = tk.Tk(); self.root.title('Philixa Tally Connector' if is_packaged() else 'Philixa Tally Connector — unsigned pilot')
         milestone('window_created')
         self.root.geometry('540x460'); self.stop = threading.Event(); self.connected = False; self.busy=False
         self.lifecycle_lock=threading.RLock()
@@ -394,7 +394,7 @@ class Connect:
         url = endpoint(self.base.get().strip(),self.local_test.get()); port = optional_port(self.port.get())
         if self.secret and not pairing and self.secret_origin != self.base.get().strip().rstrip('/'):
             raise ValueError('Address changed. Pair with this Philixa address before reconnecting.')
-        self.settings = {**self.settings,'base':self.base.get().strip(), 'port':port, 'local_test':self.local_test.get()}
+        self.settings = {**self.settings,'base':self.base.get().strip(), 'port':port, 'local_test':self.local_test.get(), 'connector_version':VERSION}
         write_settings(self.settings)
         return url
     def pair(self):
@@ -749,6 +749,47 @@ if __name__ == '__main__':
             result={'synthetic_gst_math_and_verifier':True,'protocol_version':PROTOCOL_VERSION,'native_tally_acceptance':False}
         except Exception as exc:result={'error':type(exc).__name__}
         Path(sys.argv[sys.argv.index('--gst-self-test')+2]).write_text(json.dumps(result))
+    elif '--alter-sync-self-test' in sys.argv:
+        result={}
+        try:
+            import tempfile
+            import xml.etree.ElementTree as ET
+            from app.services.tally import (
+                tally_alter_sync_codec as codec,
+                tally_purchase_history,
+                tally_master_actions,
+                tally_goods_receipt,
+                tally_receipt_link,
+                tally_gst_purchase,
+                tally_multi_purchase,
+                tally_customer_codec,
+                tally_count,
+                tally_mcp_write_validation,
+            )
+            from app.services.purchase import purchase_identity
+            import helper.mcp_runtime  # noqa: F401
+            clean = codec.validate_alter_sync_payload({'last_master_alter_id': 1, 'last_voucher_alter_id': 2, 'as_of': '2026-12-27'})
+            assert clean == {'last_master_alter_id': 1, 'last_voucher_alter_id': 2, 'as_of': '2026-12-27'}
+            led_node = ET.fromstring('<LEDGER NAME="TimeNet"><GUID>g-1</GUID><ALTERID>5</ALTERID><PARENT>Sundry Creditors</PARENT><PARTYGSTIN>32AACCT0612L1ZP</PARTYGSTIN></LEDGER>')
+            norm = codec.normalize_ledger_xml(led_node, {'sundry creditors': {'sundry creditors'}})
+            assert norm is not None and norm['state'] == 'Kerala' and norm['is_supplier'] is True
+            class _MockConnector:
+                async def collection_after_alter_id(self, kind, company, min_alter, *, as_of=None, guid_only=False):
+                    if kind == 'Group':
+                        return [ET.fromstring('<GROUP NAME="Sundry Creditors"><PARENT>Current Liabilities</PARENT></GROUP>')]
+                    if kind == 'Ledger':
+                        return [led_node]
+                    return []
+            with tempfile.TemporaryDirectory() as tmp:
+                jpath = str(Path(tmp) / 'sync.sqlite3')
+                delta = asyncio.run(codec.execute_alter_sync_delta(_MockConnector(), 'Philixa Test', 'id-1', {}, None, None, jpath))
+                assert delta['counts']['ledgers'] == 1 and delta['max_master_alter_id'] == 5
+                recon = asyncio.run(codec.execute_alter_guid_reconcile(_MockConnector(), 'Philixa Test', 'id-1', {}, None, None, jpath))
+                assert recon['counts']['ledgers'] == 1
+            result={'protocol_version':PROTOCOL_VERSION,'alter_sync_ready':True,'all_protocol_imports':True,'real_tally_called':False}
+        except Exception as exc:result={'error':type(exc).__name__}
+        Path(sys.argv[sys.argv.index('--alter-sync-self-test')+1]).write_text(json.dumps(result))
+        sys.exit(1 if 'error' in result else 0)
     elif '--mcp-self-test' in sys.argv:
         # Packaging smoke test: no GUI, pairing changes, company reads, or imports.
         result={}

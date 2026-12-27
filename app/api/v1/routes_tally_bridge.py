@@ -30,7 +30,7 @@ def installer_path(capability='base'):
     # Prefer released builds only; never distribute an MCP candidate by accident.
     versions = ('3.5.1',) if capability=='gst_purchase' else ('3.5.1','3.5.0','3.4.0') if capability=='multi_purchase' else ('3.5.1','3.5.0','3.4.0','3.3.1','3.3.0') if capability == 'customer_ledger' else ('3.5.1','3.5.0','3.4.0','3.3.1','3.1.1')
     # Prefer newest Protocol 13 connector build first when present on disk.
-    versions=('3.8.1','3.8.0','3.7.1','3.7.0','3.6.0')+versions
+    versions=('3.8.2','3.8.1','3.8.0','3.7.1','3.7.0','3.6.0')+versions
     return next((p for version in versions if (p := Path('data/downloads/PhilixaTallyConnectorSetup-'+version+'.exe')).is_file()), None)
 
 @router.get('/helper/download')

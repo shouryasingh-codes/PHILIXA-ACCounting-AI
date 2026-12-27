@@ -156,16 +156,70 @@ async def heartbeat(body: ConnectorHealth, device: TallyDevice = Depends(device_
     permitted={r.identity for r in rows}
     if len({c.identity for c in body.companies})!=len(body.companies) or any(c.identity not in permitted for c in body.companies):
         raise HTTPException(403,'Unapproved company diagnostic')
-    data=body.model_dump();data['_credential_version']=device.credential_hash;data['received_at']=datetime.now(timezone.utc).isoformat()
+    now_iso=datetime.now(timezone.utc).isoformat()
+    data=body.model_dump();data['_credential_version']=device.credential_hash;data['received_at']=now_iso;data['last_heartbeat_at']=now_iso
     if body.package_kind == 'msix':
         data['startup_configured'] = body.startup_state in ('enabled','enabled_by_policy')
     redis=await get_redis_client()
+    diag_key='tally:diagnostics:'+device.id
+    dev_miss_key='tally:diag-miss:'+device.id
     try:
-        await redis.set('tally:diagnostics:'+device.id,json.dumps(data),ex=45)
-        # A closed/unreachable company invalidates prior live proof immediately.
-        for row in rows:
-            if body.tally_state!='available' or not any(c.identity==row.identity and c.reachable for c in body.companies):
-                await redis.delete(live_key(device,row.identity))
+        prior_raw=await redis.get(diag_key)
+        prior=None
+        if prior_raw:
+            try:
+                loaded=json.loads(prior_raw)
+                if isinstance(loaded,dict) and loaded.get('_credential_version')==device.credential_hash:
+                    prior=loaded
+            except (ValueError,TypeError):
+                prior=None
+
+        if body.tally_state=='closed':
+            data['grace_active']=False
+            await redis.set(diag_key,json.dumps(data),ex=180)
+            await redis.delete(dev_miss_key,*(('tally:diag-miss:'+device.id+':'+r.identity) for r in rows),*(live_key(device,r.identity) for r in rows))
+        elif body.tally_state=='unreachable':
+            miss=int(await redis.incr(dev_miss_key))
+            await redis.expire(dev_miss_key,180)
+            if miss<2 and prior and prior.get('tally_state')=='available':
+                preserved={**prior,'last_heartbeat_at':now_iso,'grace_active':True,'pending_tally_state':'unreachable'}
+                await redis.set(diag_key,json.dumps(preserved),ex=180)
+            else:
+                data['grace_active']=False
+                await redis.set(diag_key,json.dumps(data),ex=180)
+                if rows:
+                    await redis.delete(*(live_key(device,r.identity) for r in rows))
+        else:
+            await redis.delete(dev_miss_key)
+            prior_companies={c['identity']:bool(c.get('reachable')) for c in (prior or {}).get('companies',[]) if isinstance(c,dict) and 'identity' in c}
+            prior_healthy=bool(prior and prior.get('tally_state')=='available')
+            pending_unreach=[]
+            merged_companies=[]
+            incoming_by_id={c.identity:c for c in body.companies}
+            for row in rows:
+                co_miss_key='tally:diag-miss:'+device.id+':'+row.identity
+                inc=incoming_by_id.get(row.identity)
+                if inc is not None and inc.reachable:
+                    await redis.delete(co_miss_key)
+                    merged_companies.append(inc.model_dump())
+                else:
+                    miss=int(await redis.incr(co_miss_key))
+                    await redis.expire(co_miss_key,180)
+                    if miss<2 and prior_healthy and prior_companies.get(row.identity) is True:
+                        pending_unreach.append(row.identity)
+                        merged_companies.append({'identity':row.identity,'reachable':True})
+                    else:
+                        if inc is not None:
+                            merged_companies.append(inc.model_dump())
+                        await redis.delete(live_key(device,row.identity))
+            data['companies']=merged_companies
+            data['last_healthy_at']=now_iso
+            if pending_unreach:
+                data['grace_active']=True
+                data['pending_unreachable_companies']=pending_unreach
+            else:
+                data['grace_active']=False
+            await redis.set(diag_key,json.dumps(data),ex=180)
     finally:await redis.aclose()
     return {'accepted':True}
 
@@ -223,7 +277,21 @@ async def helper_status(principal: CurrentPrincipal, db: AsyncSession = Depends(
             company_health.append({'id':row.id,'reachable':reachable.get(row.identity,False) if device and row.device_id==device.id else False,'stock_read_verified':bool(proof),'last_live_read_at':proof})
     finally: await redis.aclose()
     state=connection_state(bool(device),online,diagnostics,company_health)
-    return {'connection_state':state,'setup_complete':state=='live_available','diagnostics':({k:v for k,v in diagnostics.items() if k not in ('companies','_credential_version')} if diagnostics else None),
+    diag_age_s=None;diag_stale=False;grace_active=False
+    if diagnostics:
+        grace_active=bool(diagnostics.get('grace_active'))
+        ref_ts=diagnostics.get('last_healthy_at') or diagnostics.get('received_at')
+        if ref_ts:
+            try:
+                parsed_ts=datetime.fromisoformat(str(ref_ts))
+                if parsed_ts.tzinfo is None:parsed_ts=parsed_ts.replace(tzinfo=timezone.utc)
+                diag_age_s=max(0,int((datetime.now(timezone.utc)-parsed_ts).total_seconds()))
+                diag_stale=diag_age_s>45
+            except (ValueError,TypeError):
+                pass
+    public_diag=({k:v for k,v in diagnostics.items() if k not in ('companies','_credential_version') and not str(k).startswith('pending_')} if diagnostics else None)
+    return {'connection_state':state,'setup_complete':state=='live_available','diagnostics':public_diag,
+            'diagnostics_stale':diag_stale,'diagnostics_age_seconds':diag_age_s,'grace_active':grace_active,
             'company_health':company_health,'diagnostics_update_required':bool(device and online and not diagnostics),
             'paired': bool(device), 'online': online, 'can_configure': principal.role in ('owner','admin'),
             'mode': 'paired-helper' if device else 'unpaired', 'device_status': 'online' if online else 'offline',

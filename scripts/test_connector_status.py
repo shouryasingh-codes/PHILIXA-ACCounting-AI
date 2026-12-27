@@ -69,6 +69,8 @@ class HeartbeatTests(unittest.IsolatedAsyncioTestCase):
         redis=await get_redis_client()
         try:
             await redis.delete('tally:online:'+self.device.id,'tally:diagnostics:'+self.device.id,'tally:protocol:'+self.device.id,
+                               'tally:diag-miss:'+self.device.id,
+                               *(('tally:diag-miss:'+self.device.id+':'+r.identity) for r in self.rows),
                                *(live_key(self.device,r.identity) for r in self.rows))
         finally:await redis.aclose()
         await self.fixture.asyncTearDown()
@@ -133,5 +135,37 @@ class HeartbeatTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(status['helper_update_required'])
         self.assertFalse(status['gst_purchase_update_required'])
         self.assertIn('purchase_history',status['read_capabilities'])
+
+    async def test_anti_flap_two_miss_grace_and_ttl_180(self):
+        await self.online();await routes.heartbeat(self.body(),self.device,self.db)
+        async def stock(*args,**kwargs):return {'company':kwargs['company'],'identity':kwargs['identity'],'items':[]}
+        with patch.object(routes,'transport',side_effect=stock):
+            status=await routes.check_setup(self.owner,self.db)
+        self.assertTrue(status['setup_complete'])
+        redis=await get_redis_client()
+        try:
+            ttl=await redis.ttl('tally:diagnostics:'+self.device.id)
+            self.assertGreater(ttl,100)
+        finally:await redis.aclose()
+        # Miss #1: unreachable preserves live_available with grace_active=True
+        await routes.heartbeat(self.body('unreachable'),self.device,self.db)
+        s1=await routes.helper_status(self.owner,self.db)
+        self.assertEqual(s1['connection_state'],'live_available')
+        self.assertTrue(s1['grace_active'])
+        self.assertNotIn('pending_tally_state',s1['diagnostics'])
+        # Miss #2: unreachable flips state and deletes live_key
+        await routes.heartbeat(self.body('unreachable'),self.device,self.db)
+        s2=await routes.helper_status(self.owner,self.db)
+        self.assertEqual(s2['connection_state'],'tally_unreachable')
+        self.assertFalse(s2['grace_active'])
+        self.assertTrue(all(not c['stock_read_verified'] for c in s2['company_health']))
+        # Closed is immediate with zero grace even after fresh healthy beat
+        await routes.heartbeat(self.body('available'),self.device,self.db)
+        with patch.object(routes,'transport',side_effect=stock):
+            await routes.check_setup(self.owner,self.db)
+        await routes.heartbeat(self.body('closed'),self.device,self.db)
+        s3=await routes.helper_status(self.owner,self.db)
+        self.assertEqual(s3['connection_state'],'tally_closed')
+        self.assertFalse(s3['grace_active'])
 
 if __name__=='__main__':unittest.main()

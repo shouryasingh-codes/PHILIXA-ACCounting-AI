@@ -709,7 +709,7 @@ def test_all_26_mcp_read_tools_validated_and_display_codecs():
             },
             reg_tool,
         )
-        assert res['rows'] == [['October 2026', '₹1,000.00', '', '₹-1,000.00']]
+        assert res['rows'] == [['October 2026', '₹1,000.00', '', '₹1,000.00 Dr']]
         if reg_tool == 'get_purchase_register':
             assert res['title'] == 'Purchase register — monthly summary'
 
@@ -728,7 +728,7 @@ def test_all_26_mcp_read_tools_validated_and_display_codecs():
         },
         'get_profit_and_loss',
     )
-    assert pl['rows'] == [['Purchase Accounts', '-349865.00']]
+    assert pl['rows'] == [['Purchase Accounts', '₹3,49,865.00 Dr']]
 
     # Balance Sheet native BSNAME + BSAMT
     bs = tally_mcp_reports.display(
@@ -745,7 +745,7 @@ def test_all_26_mcp_read_tools_validated_and_display_codecs():
         },
         'get_balance_sheet',
     )
-    assert bs['rows'] == [['Current Liabilities', '411000.20']]
+    assert bs['rows'] == [['Current Liabilities', '₹4,11,000.20 Cr']]
 
     # Trial balance / GST DSPACCNAME + DSPACCINFO
     tb = tally_mcp_reports.display(
@@ -757,7 +757,7 @@ def test_all_26_mcp_read_tools_validated_and_display_codecs():
         },
         'get_trial_balance',
     )
-    assert tb['rows'] == [['TimeNet', '384798.00']]
+    assert tb['rows'] == [['TimeNet', '₹3,84,798.00 Cr']]
 
     # Empty-column pruning drops all-blank ledger fields while preserving populated & fallback col 0
     pruned = tally_mcp_reports.display(

@@ -12,7 +12,7 @@ from app.services.tally.tally_stock import resolve_scope
 from app.services.tally.tally_bridge import request_job
 from app.services.tally.tally_connector import TallyError
 from app.services.tally.tally_mcp import validate_arguments, PIN
-from app.services.tally.tally_mcp_reports import report_catalog, dates, display, LABELS
+from app.services.tally.tally_mcp_reports import FORMAT_VERSION, report_catalog, dates, display, LABELS
 
 
 logger = logging.getLogger(__name__)
@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 def _mcp_cache_key(org_id: str, company_id: str, tool: str, arguments: dict, m_alter: int, v_alter: int) -> str:
     args_sha = hashlib.sha256(json.dumps(arguments, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:24]
-    return f'mcp:report:{PIN[:12]}:{org_id}:{company_id}:{tool}:{args_sha}:{int(m_alter)}:{int(v_alter)}'
+    return f'mcp:report:{PIN[:12]}:{FORMAT_VERSION}:{org_id}:{company_id}:{tool}:{args_sha}:{int(m_alter)}:{int(v_alter)}'
 
 
 async def _assert_live_actor_authorized(db, principal, parsed, company, device, original_hash):
@@ -140,8 +140,29 @@ async def read_report(db, principal, parsed):
     if not isinstance(data,dict) or any(data.get(k)!=v for k,v in
         {'company':company.name,'identity':company.identity,'tool':parsed.mcp_tool,'commit':PIN,'backend':'mcp'}.items()):
         raise HTTPException(502,'MCP scope/version mismatch')
-    try: view=display(data.get('result'),parsed.mcp_tool)
-    except TallyError:
+    try:
+        view = display(data.get('result'), parsed.mcp_tool, arguments=arguments)
+    except TallyError as exc:
+        top_keys: list[str] = []
+        env_keys: list[str] = []
+        payload_bytes = 0
+        try:
+            blocks = (data.get('result') or {}).get('content') if isinstance(data.get('result'), dict) else None
+            if isinstance(blocks, list):
+                raw_text = '\n'.join(str(b.get('text', '')) for b in blocks if isinstance(b, dict))
+                payload_bytes = len(raw_text.encode('utf-8'))
+                parsed_meta = json.loads(raw_text)
+                if isinstance(parsed_meta, dict):
+                    top_keys = [str(k)[:40] for k in list(parsed_meta.keys())[:12]]
+                    env = parsed_meta.get('ENVELOPE')
+                    if isinstance(env, dict):
+                        env_keys = [str(k)[:40] for k in list(env.keys())[:12]]
+        except Exception:
+            pass
+        logger.warning(
+            'tally_mcp_display_rejected company=%s tool=%s reason=%s top_keys=%s env_keys=%s bytes=%s',
+            company.id, parsed.mcp_tool, str(exc)[:120], top_keys, env_keys, payload_bytes,
+        )
         return {'response':'Tally report format/reply verify nahi hui. Is result ko financial report na maanein.', 'capability':'unverified_result'}
     view.update(company=company.name,arguments=arguments,read_at=datetime.now(timezone.utc).isoformat())
     if cache_key:

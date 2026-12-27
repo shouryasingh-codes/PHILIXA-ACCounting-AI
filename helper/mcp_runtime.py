@@ -89,9 +89,15 @@ class ReadGateway:
                     if len(output)>MAX_BYTES: raise TallyError('MCP report too large.')
                     # HTTP 200 can contain a rejected canned report. Do not pass it
                     # to upstream cleanup as an apparently successful empty report.
+                    # Match explicit XML error tags unconditionally; only check raw text
+                    # markers when the response does not look like a valid data envelope.
                     normalized=output.lower()
-                    if any(marker in normalized for marker in (b'<lineerror>',b'<error>',b'<tallyrequesterror>',b'unknown request',b'error in tdl')):
-                        raise TallyError('Tally rejected the report.')
+                    tag_markers=(b'<lineerror>',b'<error>',b'<tallyrequesterror>')
+                    triggered=next((m for m in tag_markers if m in normalized),None)
+                    if triggered is None and b'<envelope' not in normalized and b'<data' not in normalized:
+                        triggered=next((m for m in (b'unknown request',b'error in tdl') if m in normalized),None)
+                    if triggered is not None:
+                        raise TallyError(f'Tally rejected the report ({triggered.decode("ascii","ignore")}).')
                     handler.send_response(200); handler.send_header('Content-Type','text/xml'); handler.end_headers()
                     handler.wfile.write(output)
                 except Exception:

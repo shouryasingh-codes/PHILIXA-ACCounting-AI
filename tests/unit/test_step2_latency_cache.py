@@ -192,13 +192,14 @@ def test_mcp_report_alter_id_cache_hit_invalidation_and_auth(monkeypatch):
     assert req_job.await_count == 1
     assert len(fake_redis.store) == 1
     first_key = next(iter(fake_redis.store))
+    assert ':v2:' in first_key
     assert ':263:38' in first_key
 
     # 2. Same AlterID -> hits Redis cache cleanly without calling request_job
     r2 = asyncio.run(tally_mcp_service.read_report(db, principal, parsed))
     assert r2['capability'] == 'read_result'
     assert r2['cache_hit'] is True
-    assert r2['mcp_report']['rows'] == [['Purchases', '-349865.00']]
+    assert r2['mcp_report']['rows'] == [['Purchases', '₹3,49,865.00 Dr']]
     assert req_job.await_count == 1
 
     # 3. Voucher AlterID bumps 38 -> 39 -> cache misses automatically and fetches fresh

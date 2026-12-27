@@ -246,28 +246,52 @@ function processRefreshQueue(error = null) {
   refreshQueue = [];
 }
 
-// --- CSRF Cookie Helper ---
+// --- CSRF Cookie Helper (Cookie-first to avoid stale in-memory tokens) ---
 function getCsrfToken() {
+  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
+  if (match && match[1]) {
+    const cookieToken = decodeURIComponent(match[1]);
+    authState.csrfToken = cookieToken;
+    return cookieToken;
+  }
   if (authState.csrfToken) {
     return authState.csrfToken;
   }
-  const match = document.cookie.match(/(?:^|;\s*)csrf_token=([^;]+)/);
-  if (match && match[1]) {
-    return decodeURIComponent(match[1]);
-  }
   return null;
+}
+
+let csrfReseedPromise = null;
+async function ensureFreshCsrfToken(failedToken) {
+  let fresh = getCsrfToken();
+  if (fresh && fresh !== failedToken) return fresh;
+  if (!csrfReseedPromise) {
+    csrfReseedPromise = fetch("/api/v1/auth/me", {
+      method: "GET",
+      credentials: "include",
+    })
+      .catch(() => null)
+      .finally(() => {
+        csrfReseedPromise = null;
+      });
+  }
+  await csrfReseedPromise;
+  return getCsrfToken();
 }
 
 // --- Universal Secure Fetch Wrapper ---
 async function fetchWithAuth(url, options = {}) {
   const method = (options.method || "GET").toUpperCase();
   const headers = new Headers(options.headers || {});
+  const isMutating = !["GET", "HEAD", "OPTIONS", "TRACE"].includes(method);
 
   // Attach X-CSRF-Token on mutating requests
-  if (!["GET", "HEAD", "OPTIONS", "TRACE"].includes(method)) {
-    const token = getCsrfToken();
-    if (token && !headers.has("X-CSRF-Token")) {
-      headers.set("X-CSRF-Token", token);
+  let sentCsrf = null;
+  if (isMutating) {
+    sentCsrf = getCsrfToken();
+    if (sentCsrf && !headers.has("X-CSRF-Token")) {
+      headers.set("X-CSRF-Token", sentCsrf);
+    } else if (headers.has("X-CSRF-Token")) {
+      sentCsrf = headers.get("X-CSRF-Token");
     }
   }
 
@@ -288,6 +312,20 @@ async function fetchWithAuth(url, options = {}) {
     url.includes("/auth/forgot-password") ||
     url.includes("/auth/reset-password");
 
+  // Single-flight bounded 1x retry on mutating CSRF 403 only (never RBAC/business 403s)
+  if (response.status === 403 && isMutating && !isAuthBypassUrl && !options._csrfRetry) {
+    const errPayload = await response.clone().json().catch(() => ({}));
+    const detail = typeof errPayload?.detail === "string" ? errPayload.detail : "";
+    if (/csrf/i.test(detail)) {
+      const nextCsrf = await ensureFreshCsrfToken(sentCsrf);
+      if (nextCsrf) {
+        const retryHeaders = new Headers(options.headers || {});
+        retryHeaders.set("X-CSRF-Token", nextCsrf);
+        return fetchWithAuth(url, { ...options, headers: retryHeaders, _csrfRetry: true });
+      }
+    }
+  }
+
   // Handle 401 Unauthorized with Single-Flight Refresh
   if (response.status === 401 && !isAuthBypassUrl && !options._retry) {
     if (isRefreshing) {
@@ -303,15 +341,28 @@ async function fetchWithAuth(url, options = {}) {
     isRefreshing = true;
 
     try {
-      const refreshHeaders = new Headers({ "Content-Type": "application/json" });
-      const csrf = getCsrfToken();
-      if (csrf) refreshHeaders.set("X-CSRF-Token", csrf);
+      const postRefresh = async (csrfVal) => {
+        const refreshHeaders = new Headers({ "Content-Type": "application/json" });
+        if (csrfVal) refreshHeaders.set("X-CSRF-Token", csrfVal);
+        return fetch("/api/v1/auth/refresh", {
+          method: "POST",
+          credentials: "include",
+          headers: refreshHeaders,
+        });
+      };
 
-      const refreshRes = await fetch("/api/v1/auth/refresh", {
-        method: "POST",
-        credentials: "include",
-        headers: refreshHeaders,
-      });
+      const initialCsrf = getCsrfToken();
+      let refreshRes = await postRefresh(initialCsrf);
+      if (refreshRes.status === 403) {
+        const errPayload = await refreshRes.clone().json().catch(() => ({}));
+        const detail = typeof errPayload?.detail === "string" ? errPayload.detail : "";
+        if (/csrf/i.test(detail)) {
+          const nextCsrf = await ensureFreshCsrfToken(initialCsrf);
+          if (nextCsrf) {
+            refreshRes = await postRefresh(nextCsrf);
+          }
+        }
+      }
 
       if (!refreshRes.ok) {
         throw new Error(`Refresh returned status ${refreshRes.status}`);
@@ -507,6 +558,7 @@ function handleSessionExpired() {
   authState.user = null;
   authState.activeOrganization = null;
   authState.role = null;
+  authState.csrfToken = null;
   
   if (!["invite-accept", "verify-email", "verify-pending", "reset-password"].includes(authState.view)) {
     showAuthOverlay("login");
@@ -693,9 +745,9 @@ async function handleDemoLogin(e) {
     const res = await api("/api/v1/auth/demo-login", {
       method: "POST"
     });
-    // Set CSRF token
+    // Sync CSRF token in memory (cookie remains primary source)
     if (res.csrf_token) {
-      localStorage.setItem("csrf_token", res.csrf_token);
+      authState.csrfToken = res.csrf_token;
     }
     await bootstrapSession(); // Reload state with new session
   } catch (err) {
@@ -873,6 +925,7 @@ async function handleLogout() {
   authState.user = null;
   authState.activeOrganization = null;
   authState.role = null;
+  authState.csrfToken = null;
   authState.memberships = [];
   state.clients = [];
   state.commitments = [];
@@ -3167,6 +3220,9 @@ async function handleGoogleCredentialResponse(response) {
     if (!res.ok) {
       showAuthError(document.getElementById("loginError"), data.detail || "Google Sign-In failed.");
       return;
+    }
+    if (data.csrf_token) {
+      authState.csrfToken = data.csrf_token;
     }
     await bootstrapSession();
   } catch (err) {

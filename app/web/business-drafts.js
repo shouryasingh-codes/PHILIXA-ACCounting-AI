@@ -570,6 +570,7 @@
       const button=document.createElement('button');button.type='button';
       const lines=row.content?normalLines(row.content):[],inv=row.content?.invoice_number;
       button.textContent=(row.document_filename||row.content?.party_name||'Incomplete purchase')+(inv?' ['+inv+']':'')+' · '+(lines[0]?.item_name||'')+' · '+row.queue_bucket;
+      button.title=button.textContent;
       button.addEventListener('click',()=>openQueueBill(row));list.append(button);queueButtons.push(button);
       if(row.ready){
         const label=document.createElement('label'),check=document.createElement('input');check.type='checkbox';

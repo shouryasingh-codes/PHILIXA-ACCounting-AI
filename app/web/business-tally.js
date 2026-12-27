@@ -7,6 +7,8 @@
   const top=document.getElementById('businessConnectionTop');
   top.lastChild.textContent=' Connection settings';
   let generation=0, saved=null, pollBusy=false, verifyBusy=false, lastVerify=0, pendingDiscovery=false;
+  let lastBadgeState=null, lastVerifiedLiveAt=null, degradedPollCount=0, authPollStopped=false;
+  const DEGRADE_THRESHOLD=2;
   const pendingInvByDraft=new Map();
   const readStatus=document.getElementById('tallyReadStatus');
   const access=document.getElementById('tallyCompanyAccess');
@@ -21,7 +23,24 @@
   const stateLabels={setup_needed:'Setup needed',connector_offline:'Connector offline',tally_closed:'Tally closed',
     tally_unreachable:'Tally unreachable',company_unavailable:'Company unavailable',company_approval_needed:'Choose companies',
     checking:'Checking live connection',live_available:'Live available',update_required:'Update required'};
-  function showConnectionBadge(data) {
+  function showConnectionBadge(data, opts={}) {
+    const nextState=data.connection_state || (data.online?'connector_online':'connector_offline');
+    const isBackgroundDegrade=!opts.immediate && !dialog.open && lastBadgeState==='live_available' && nextState!=='live_available';
+    if(isBackgroundDegrade){
+      degradedPollCount++;
+      if(degradedPollCount<DEGRADE_THRESHOLD){
+        top.lastChild.textContent=' '+stateLabels.live_available;
+        top.title='Last verified live at '+(lastVerifiedLiveAt || new Date().toLocaleTimeString());
+        return;
+      }
+    }else{
+      degradedPollCount=0;
+    }
+    lastBadgeState=nextState;
+    if(nextState==='live_available'){
+      lastVerifiedLiveAt=new Date().toLocaleTimeString();
+      degradedPollCount=0;
+    }
     top.lastChild.textContent=' '+(stateLabels[data.connection_state] || (data.online?'Connector online':'Connector offline'));
     top.title='Connector connection and live Tally availability are checked separately.';
   }
@@ -31,7 +50,7 @@
     setupButton.textContent=saved?.test_company&&saved.company?'✓ Purchase entry setup ('+saved.company+')':'Purchase entry setup (1 step)';
   }
   function paintStatus(data) {
-    showConnectionBadge(data);
+    showConnectionBadge(data,{immediate:true});
     const messages={setup_needed:'Complete installation and pairing once.',connector_offline:'Connector offline. Open Windows Start → Philixa Tally Connector. If missing, download below.',
       tally_closed:'Connector online. Tally band hai; khulte hi automatically retry hoga.',
       tally_unreachable:'Connector online, lekin Tally HTTP server reachable nahi. Tally server configuration check karein.',
@@ -69,14 +88,20 @@
   }
   document.getElementById('tallyVerifySetup').addEventListener('click',()=>verifySetup(generation,true));
   async function refreshConnectionBadge() {
-    if(pollBusy || document.hidden || !document.getElementById('authModal').classList.contains('hidden'))return;
+    if(authPollStopped || pollBusy || document.hidden || !document.getElementById('authModal').classList.contains('hidden'))return;
+    if(typeof window.getBusinessChatScope==='function' && !window.getBusinessChatScope())return;
     pollBusy=true;const id=generation;
     try {
       const data=await api('/helper/status');if(id!==generation)return;
       if(dialog.open)paintStatus(data);else showConnectionBadge(data);
       if(pendingDiscovery && data.online && dialog.open){pendingDiscovery=false;document.getElementById('tallyDiscover').click();}
       if(data.connection_state==='checking' && Date.now()-lastVerify>60000)await verifySetup(id);
-    }catch(error){if(id===generation)top.lastChild.textContent=' Connection status unavailable';}
+    }catch(error){
+      if(id===generation){
+        if(error?.status===401){authPollStopped=true;top.lastChild.textContent=' Sign in required';}
+        else top.lastChild.textContent=' Connection status unavailable';
+      }
+    }
     finally{pollBusy=false;}
   }
   async function loadReadStatus(id=generation) {
@@ -273,9 +298,10 @@
     }catch(error){if(id===generation)status.textContent=error.message;}
     finally{if(id===generation){button.disabled=false;status.scrollIntoView({block:'nearest'});}}
   });
-  const reset=()=>{generation++;saved=null;pendingDiscovery=false;lastVerify=0;approved=[];discovered=[];access.hidden=true;companyList.replaceChildren();pair.reset();form.hidden=true;dialog.close();top.lastChild.textContent=' Connection settings';};
+  const reset=()=>{generation++;saved=null;pendingDiscovery=false;lastVerify=0;lastBadgeState=null;lastVerifiedLiveAt=null;degradedPollCount=0;authPollStopped=false;approved=[];discovered=[];access.hidden=true;companyList.replaceChildren();pair.reset();form.hidden=true;dialog.close();top.lastChild.textContent=' Connection settings';};
   document.getElementById('workspaceSelect')?.addEventListener('change',()=>{reset();refreshConnectionBadge();});
-  new MutationObserver(()=>{if(!document.getElementById('authModal').classList.contains('hidden')) reset();else refreshConnectionBadge();})
+  window.addEventListener?.('business-auth-ready',()=>{authPollStopped=false;refreshConnectionBadge();});
+  new MutationObserver(()=>{if(!document.getElementById('authModal').classList.contains('hidden')) reset();else {authPollStopped=false;refreshConnectionBadge();}})
     .observe(document.getElementById('authModal'),{attributes:true,attributeFilter:['class']});
   dialog.addEventListener('close',()=>{generation++;});
   refreshConnectionBadge();
@@ -383,14 +409,20 @@
       const foot=document.createElement('div');foot.className='business-report-foot';
       const count=document.createElement('p');count.className='business-report-count';foot.append(count);
       const draw=()=>{
-        const q=searchInput?searchInput.value.toLocaleLowerCase():'';
+        const rawQ=searchInput?searchInput.value:'';
+        const q=rawQ.toLocaleLowerCase();
+        const isFiltered=Boolean(rawQ.trim());
+        const total=(report.rows||[]).length;
         const matches=(report.rows||[]).filter(row=>!q||row.some(v=>String(v).toLocaleLowerCase().includes(q)));
         body.replaceChildren();
         matches.slice(0,200).forEach(row=>{const tr=document.createElement('tr');row.forEach(v=>{const td=document.createElement('td');td.textContent=v;tr.append(td);});body.append(tr);});
-        if(isAnalytics){
-          count.textContent=matches.length?`Showing ${Math.min(matches.length,200)} of ${fmtRows(matches.length)}.`:'No matching rows.';
+        const truncSuffix=(!isAnalytics&&report.truncated)?' Report limited to 2000 rows; choose a narrower date range.':'';
+        if(matches.length===0){
+          count.textContent=isFiltered?'No matching rows.':'No rows.';
+        }else if(isFiltered){
+          count.textContent=`Showing ${Math.min(matches.length,200)} of ${fmtRows(matches.length)} matching (filtered from ${fmtRows(total)}).${truncSuffix}`;
         }else{
-          count.textContent=`Showing ${Math.min(matches.length,200)} of ${matches.length} matching ${matches.length===1?'row':'rows'}.${report.truncated?' Report limited to 2000 rows; choose a narrower date range.':''}`;
+          count.textContent=`Showing ${Math.min(total,200)} of ${fmtRows(total)}.${truncSuffix}`;
         }
       };
       if(searchInput)searchInput.addEventListener('input',draw);

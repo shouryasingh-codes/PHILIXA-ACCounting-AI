@@ -21,6 +21,7 @@
   let requestController = null;
   let transcript=[], activeScope=null;
   let conversationId=null, conversationRevision=0, chatSummaries=[], loadingChat=false, restorePromise=null;
+  let ensureConvPromise=null, ensureConvScopeEpoch=null;
   let saveQueue=Promise.resolve(), pendingSaveKey=null;
   let lastDeletedChat=null, mutatingChat=false;
   let purchaseMeter=null;
@@ -42,7 +43,7 @@
       }
     } catch (_) {}
   }
-  loadTaskCapabilities();
+  if (typeof window.getBusinessChatScope !== 'function' || window.getBusinessChatScope()) loadTaskCapabilities();
 
   // AI Engine Switcher (Groq <-> Gemini)
   const engineGroqBtn = document.getElementById('engineGroqBtn');
@@ -97,7 +98,7 @@
   engineGroqBtn?.addEventListener('click', () => switchEngine('groq'));
   engineGeminiBtn?.addEventListener('click', () => switchEngine('gemini'));
   window.addEventListener('business-auth-ready', () => { loadActiveEngine(); loadTaskCapabilities(); });
-  loadActiveEngine();
+  if (typeof window.getBusinessChatScope !== 'function' || window.getBusinessChatScope()) loadActiveEngine();
   const taskPolls=new WeakMap();
   function watchAgentTask(node,data,originalText){
     if(!data.task_id||!['queued','running','waiting_context','verification_pending'].includes(data.status))return;
@@ -196,6 +197,35 @@
     }catch(error){if(scope===activeScope)status.textContent=error.message;}
     finally{mutatingChat=false;if(scope===activeScope)renderChatList();}
   }
+  async function ensureConversation(scope, marker) {
+    if (conversationId) return conversationId;
+    const key = JSON.stringify([scope, marker]);
+    if (ensureConvPromise && ensureConvScopeEpoch === key) return ensureConvPromise;
+    const orgId = JSON.parse(scope).organization_id;
+    const promise = chatApi('', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ organization_id: orgId }),
+    }).then(created => {
+      if (scope !== activeScope || marker !== epoch) return null;
+      conversationId = created.id;
+      conversationRevision = created.revision;
+      store.selectConversation(conversationId);
+      chatSummaries = [created, ...chatSummaries.filter(c => c.id !== created.id)].slice(0, 100);
+      renderChatList();
+      return conversationId;
+    });
+    ensureConvPromise = promise;
+    ensureConvScopeEpoch = key;
+    try {
+      return await promise;
+    } finally {
+      if (ensureConvPromise === promise) {
+        ensureConvPromise = null;
+        ensureConvScopeEpoch = null;
+      }
+    }
+  }
   function queueChatSave() {
     const scope=activeScope, id=epoch, key=JSON.stringify([scope, id]);
     if(pendingSaveKey===key)return;
@@ -205,9 +235,8 @@
       if(scope!==activeScope||id!==epoch)return;
       const snapshot=JSON.parse(JSON.stringify(transcript));
       if(!conversationId){
-        const created=await chatApi('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({organization_id:JSON.parse(scope).organization_id})});
-        if(scope!==activeScope||id!==epoch)return;
-        conversationId=created.id;conversationRevision=created.revision;store.selectConversation(conversationId);
+        const cid=await ensureConversation(scope,id);
+        if(!cid||scope!==activeScope||id!==epoch)return;
       }
       const updated=await chatApi('/'+encodeURIComponent(conversationId),{method:'PUT',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({revision:conversationRevision,messages:snapshot})});
@@ -234,20 +263,27 @@
   const reset = () => {
     purchaseMeter?.select(null);
     attachments?.clear();window.closeChatBillPreviews?.();
-    epoch++; pendingSaveKey=null; requestController?.abort(); voice.cancel(); busy = false; history = [];
+    epoch++; pendingSaveKey=null; ensureConvPromise=null; ensureConvScopeEpoch=null; requestController?.abort(); voice.cancel(); busy = false; history = [];
     transcript=[];storageWarning='';serverSaveFailed=false;
     messages.querySelectorAll('audio').forEach(audio => audio.pause());
     audioUrls.forEach(url => URL.revokeObjectURL(url)); audioUrls.clear();
     messages.replaceChildren(); welcome.hidden = false; input.value = ''; status.textContent = ''; resize();
   };
+  const voiceHeaderBtn = document.getElementById('businessVoiceHeaderBtn');
   const voice = window.createBusinessVoice({
     onTranscript: text => submit(text, true),
     onStatus: text => { status.textContent = text; },
     onActive: active => {
       voiceActive = active; mic.setAttribute('aria-pressed', String(active));
-      mic.setAttribute('aria-label', active ? 'Recording roko' : 'AI se bolkar baat karein'); resize();
+      mic.setAttribute('aria-label', active ? 'Recording roko' : 'AI se bolkar baat karein');
+      if (voiceHeaderBtn) {
+        voiceHeaderBtn.setAttribute('aria-pressed', String(active));
+        voiceHeaderBtn.classList.toggle('is-active', active);
+      }
+      resize();
     }
   });
+  voiceHeaderBtn?.addEventListener('click', () => mic.click());
 
   const resize = () => {
     input.style.height = 'auto';
@@ -520,7 +556,7 @@
     busy=true;welcome.hidden=true;voice.cancel();resize();const marker=epoch,scope=activeScope;
     try{
       await saveQueue;if(serverSaveFailed)throw new Error('Chat save pending. Pehle retry karein.');
-      if(!conversationId){const created=await chatApi('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({organization_id:JSON.parse(scope).organization_id})});conversationId=created.id;conversationRevision=created.revision;store.selectConversation(conversationId);}
+      if(!conversationId){const cid=await ensureConversation(scope,marker);if(!cid||marker!==epoch||scope!==activeScope)return;}
       const payload=await attachments.stage(text,scope);if(marker!==epoch||scope!==activeScope)return;
       const response=await window.fetchWithAuth('/api/v1/business/command',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...payload,text,conversation_id:conversationId,conversation_revision:conversationRevision})});
       const result=await response.json();if(!response.ok)throw new Error(typeof result.detail==='string'?result.detail:'Bill send failed. Wahi message retry karein.');
@@ -540,11 +576,10 @@
     if (!text || busy || loadingChat || root.inert) return;
     if (!intentRouterEnabled && !taskAgentEnabled) await loadTaskCapabilities();
     const lastAssistant=[...transcript].reverse().find(m=>m.role==='assistant');
-    const newTopic=/\b(?:stock\s+(?:kitna|check|report|dikha)|reports?(?:\s|$)|customers?(?:\s|$)|supplier\s+list|new purchase|nayi purchase|purchase\s+(?:kar|ki|entry)|kharid\w*|khareed\w*|bank\s|payment\s|sales?\s)|स्टॉक|रिपोर्ट|खरीद/i.test(text);
     const taskTurn=command.task_id?{data:{task_id:command.task_id,task_revision:command.expected_revision}}:lastAssistant?.data?.task_id?lastAssistant:[...transcript].reverse().find(m=>m.role==='assistant'&&m.data?.task_id);
-    const agentTask=(!command.intent||command.intent==='create_masters')&&(intentRouterEnabled?!!(command.selection||command.context_refresh||command.task_inline):(!newTopic||command.selection||command.context_refresh||command.task_inline))&&(lastAssistant?.data?.task_id||command.selection||command.context_refresh||command.task_inline)?taskTurn?.data:null;
+    const agentTask=(!command.intent||command.intent==='create_masters')&&(intentRouterEnabled?!!(command.selection||command.context_refresh||command.task_inline):((taskAgentEnabled&&!!lastAssistant?.data?.task_id)||command.selection||command.context_refresh||command.task_inline))&&(lastAssistant?.data?.task_id||command.selection||command.context_refresh||command.task_inline)?taskTurn?.data:null;
     const inlineNode=agentTask&&command.task_inline?[...messages.children].reverse().find(n=>n.chatRecord?.data?.task_id===agentTask.task_id):null;
-    const pending=command.purchase_reply||(intentRouterEnabled?null:agentTask?null:(!command.intent&&!newTopic?lastAssistant?.data?.purchase_assistant:null));
+    const pending=command.purchase_reply||null;
     voice.cancel(); welcome.hidden = true; busy = true;
     const id = epoch;
     requestController = new AbortController();
@@ -554,9 +589,8 @@
       await saveQueue;
       if(id!==epoch)return;
       if(!conversationId&&intentRouterEnabled){
-        const created=await chatApi('',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({organization_id:JSON.parse(activeScope).organization_id})});
-        if(id!==epoch)return;
-        conversationId=created.id;conversationRevision=created.revision;store.selectConversation(conversationId);
+        const cid=await ensureConversation(activeScope,id);
+        if(!cid||id!==epoch)return;
       }
       let response = await window.fetchWithAuth(pending?'/api/v1/business/purchase-drafts/'+pending.draft_id+'/chat':'/api/v1/business/command', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
@@ -591,7 +625,6 @@
       }
       const data = await response.json();
       if (id !== epoch) return;
-      if (data?.provider) updateEngineUI(data.provider);
       const node = inlineNode||addMessage(data.response, 'assistant', false, null, data, true);
       if(inlineNode){
         setMessageText(node, displayTextFor(data, data.response), 'assistant');
@@ -630,7 +663,7 @@
         const message = isNetErr
           ? 'Server ya network connection temporarily interrupt ho gaya. Dobara try karein.'
           : (rawErr || 'AI se jawab nahi aa paya. Dobara try karein.');
-        const node=inlineNode||addMessage(message,'assistant');
+        const node=inlineNode||addMessage(message,'assistant',false,null,null,!conversationId);
         if(inlineNode){setMessageText(node, message, 'assistant');node.querySelectorAll('.business-tools').forEach(tool=>tool.remove());if(node.chatRecord)node.chatRecord.text=message;}
         if(agentTask){
           // Refresh only the task status; never replay a rejected selection.
@@ -705,6 +738,20 @@
       if (button.isConnected) button.disabled = false;
     }
   }
+  function renderProviderBadge(node, data) {
+    node.querySelectorAll('.business-provider-badge').forEach(el => el.remove());
+    if (!data || !data.provider) return;
+    const from = (data.failover_from && data.failover_from !== data.provider)
+      ? data.failover_from
+      : ((data.selected_provider && data.selected_provider !== data.provider) ? data.selected_provider : null);
+    if (!from) return;
+    const label = p => p === 'gemini' ? 'Gemini' : (p === 'groq' ? 'Groq' : String(p));
+    const badge = document.createElement('span');
+    badge.className = 'business-provider-badge';
+    badge.setAttribute('data-provider', String(data.provider));
+    badge.textContent = `Answered by ${data.provider_label || label(data.provider)} (fallback from ${label(from)})`;
+    node.append(badge);
+  }
   function renderTools(node, data, originalText) {
     const taskText=node.querySelector('.business-message-text');
     if(taskText){
@@ -723,6 +770,7 @@
     trackPurchaseReview(data);
     if(data.route_id&&data.can_retry_routing)data.routing_retry_request_id=data.routing_retry_request_id||window.crypto.randomUUID();
     if(node.chatRecord){node.chatRecord.data=data;node.chatRecord.originalText=originalText;persist();}
+    renderProviderBadge(node, data);
     if (data.source_meetings?.length) {
       const sources = document.createElement('p');
       sources.className = 'business-hint';
@@ -751,7 +799,6 @@
         const current=await response.json();
         if(!response.ok)throw new Error(typeof current.detail==='string'?current.detail:'Retry unavailable; reload chat.');
         if(marker!==epoch||!node.isConnected)return;
-        if(current?.provider)updateEngineUI(current.provider);
         setMessageText(node, displayTextFor(current, current.response), 'assistant');
         if(node.chatRecord)node.chatRecord.text=current.response;
         node.querySelectorAll('.business-tools').forEach(t=>t.remove());renderTools(node,current,originalText);

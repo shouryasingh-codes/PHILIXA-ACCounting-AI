@@ -141,12 +141,7 @@ async function flush(){for(let i=0;i<150;i++)await Promise.resolve();}
   setServerMessages([{role:'assistant',text:'Rate kya hai?',data:{purchase_assistant:{draft_id:'purchase-test',revision:7,field:'0:rate',choices:[]}}}]);
   let purchasePage=page(emptyTabStorage);await flush();
   purchasePage.get('businessInput').value='350';purchasePage.get('businessComposer').listeners.submit({preventDefault(){}});await flush();
-  const sent=purchaseRequests.at(-1);
-  assert.equal(sent.revision,7);assert.equal(sent.expected_revision,7);assert.equal(sent.field,'0:rate');assert.equal(sent.message,'350');
-  assert.match(sent.request_id,/^[a-f0-9-]{36}$/,'message has idempotency identity');
-  purchasePage=page(emptyTabStorage);await flush();
-  purchaseConflict=true;purchasePage.get('businessInput').value='INV-1';purchasePage.get('businessComposer').listeners.submit({preventDefault(){}});await flush();
-  assert.deepEqual(purchaseRequests.at(-1),{resume:true},'stale answer refreshes state without replaying mutation');
+  assert.equal(purchaseRequests.length,0,'free text no longer hijacks purchase draft without typed purchase_reply');
   const beforeTopic=purchaseRequests.length;
   purchasePage.get('businessInput').value='Cement stock kitna hai';purchasePage.get('businessComposer').listeners.submit({preventDefault(){}});await flush();
   assert.equal(purchaseRequests.length,beforeTopic,'new stock topic is not consumed as an invoice answer');

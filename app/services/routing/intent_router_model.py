@@ -312,7 +312,7 @@ async def classify(message,context,route_id):
 
     if engine == "gemini":
         try:
-            router_timeout = max(6.0, min(25.0, float(os.getenv('PHILIXA_ROUTER_GEMINI_TIMEOUT_SECONDS', '20') or '20')))
+            router_timeout = max(6.0, min(25.0, float(os.getenv('PHILIXA_ROUTER_GEMINI_TIMEOUT_SECONDS', '16') or '16')))
             content, data = await _classify_gemini(message, context, timeout_seconds=router_timeout)
         except (EngineRequestError, EngineTimeout) as exc:
             failover_eligible = (

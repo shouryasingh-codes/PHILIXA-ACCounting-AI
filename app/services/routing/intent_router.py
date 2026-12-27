@@ -114,13 +114,12 @@ class SemanticFilter(BaseModel):
                 raise ValueError(f"Filter op '{self.op}' requires value=None and values=None")
             return self
         if self.op == 'in':
-            if (
-                self.value is not None
-                and self.values
-                and len(self.values) == 1
-                and self.value.strip().casefold() == self.values[0].strip().casefold()
-            ):
-                self.value = None
+            if self.value is not None and self.values:
+                val_cf = self.value.strip().casefold()
+                vals_cf = {v.strip().casefold() for v in self.values if isinstance(v, str)}
+                joined_cf = ', '.join(v.strip() for v in self.values if isinstance(v, str)).casefold()
+                if val_cf in vals_cf or val_cf == joined_cf:
+                    self.value = None
             if not self.values or self.value is not None:
                 raise ValueError("Filter op 'in' requires non-empty 'values' and value=None")
             if any(not isinstance(v, str) or not v.strip() for v in self.values):

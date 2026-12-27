@@ -126,6 +126,13 @@ async def context_for(db,principal,request):
     # Keep last_read aligned with the effective company_id if company resolved above after loop.
     if last_read and last_read.get('company_id')!=company_id:
         last_read=None
+    known_ledger_groups: list[str] = []
+    if company_id:
+        try:
+            from app.services.tally.semantic_query import get_known_ledger_groups_warehouse
+            known_ledger_groups = await get_known_ledger_groups_warehouse(principal.organization_id, company_id)
+        except Exception:
+            known_ledger_groups = []
     context={'conversation_id':conversation.id if conversation else None,
         'prior_route_id':latest.id if latest else None,
         'conversation_revision':conversation.revision if conversation else None,
@@ -143,6 +150,8 @@ async def context_for(db,principal,request):
             [{'role':'user','text':m[:1000]} for m in state.get('messages',[])[-3:]],
         'attachment_index':attachment_index,'attachment_index_complete':attachment_complete,
         'attachment_document_ids':attachment_documents}
+    if known_ledger_groups:
+        context['known_ledger_groups']=known_ledger_groups
 
     return context
 

@@ -192,7 +192,7 @@ def test_mcp_report_alter_id_cache_hit_invalidation_and_auth(monkeypatch):
     assert req_job.await_count == 1
     assert len(fake_redis.store) == 1
     first_key = next(iter(fake_redis.store))
-    assert ':v2:' in first_key
+    assert ':v3:' in first_key
     assert ':263:38' in first_key
 
     # 2. Same AlterID -> hits Redis cache cleanly without calling request_job

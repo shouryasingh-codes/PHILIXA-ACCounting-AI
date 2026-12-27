@@ -1419,3 +1419,62 @@ def test_pr41_semantic_filter_normalization_and_company_profile_redirect():
     )
     assert q_grp.dataset == "ledger_balances"
     assert q_grp.dimensions == ["party_name"]
+
+
+@pytest.mark.asyncio
+async def test_pr42_in_filter_group_resolution_and_overdue_headline(monkeypatch):
+    from app.services.routing.query_orchestrator import _format_analytics_response
+    from app.services.tally import semantic_query as sq
+
+    # Redundant matching value on multi-item 'in' op normalized cleanly
+    f_in_multi = SemanticFilter(field="ledger_group", op="in", value="Cash-in-Hand", values=["Cash-in-Hand", "Bank Accounts"])
+    assert f_in_multi.value is None and f_in_multi.values == ["Cash-in-Hand", "Bank Accounts"]
+
+    f_in_joined = SemanticFilter(field="ledger_group", op="in", value="Cash-in-Hand, Bank Accounts", values=["Cash-in-Hand", "Bank Accounts"])
+    assert f_in_joined.value is None
+
+    # Conflicting unrelated value on 'in' op still rejected
+    with pytest.raises(ValidationError):
+        SemanticFilter(field="ledger_group", op="in", value="Unrelated", values=["Cash-in-Hand", "Bank Accounts"])
+
+    # resolve_entities() resolves ledger_group with op='in'
+    async def _fake_resolve_grp(_db, raw):
+        return {"cash": "cash-in-hand", "bank": "bank accounts"}.get(raw.casefold(), raw.casefold())
+
+    monkeypatch.setattr(sq, "_resolve_ledger_group", _fake_resolve_grp)
+    q_cash_bank = SemanticQuery(
+        dataset="ledger_balances",
+        metrics=["closing_balance"],
+        dimensions=["party_name"],
+        filters=[SemanticFilter(field="ledger_group", op="in", values=["Cash", "Bank"])],
+    )
+    resolved_q, clar, resolutions = await sq.resolve_entities(None, q_cash_bank)
+    assert clar is None
+    assert resolved_q.filters[0].values == ["cash-in-hand", "bank accounts"]
+    assert len(resolutions) == 2
+
+    # Overdue bills ordered by overdue_days uses 'Oldest overdue' headline (not 'Top ')
+    q_ov = SemanticQuery(
+        dataset="bills_outstanding",
+        metrics=["total_amount"],
+        dimensions=["party_name", "overdue_days"],
+        order_by="overdue_days",
+        order_dir="desc",
+    )
+    headline_ov, _ = _format_analytics_response(
+        "Philixa Test",
+        q_ov,
+        {
+            "rows": [
+                {"party_name": "Sharma Traders", "overdue_days": "87", "total_amount": "1750.00"},
+                {"party_name": "TimeNet", "overdue_days": "55", "total_amount": "384798.00"},
+            ],
+            "dimensions": ["party_name", "overdue_days"],
+            "metrics": ["total_amount"],
+            "totals": {"total_amount": "386548.00"},
+            "watermark": {"last_synced_at": "2026-12-22T19:05:44+05:30", "last_voucher_alter_id": 38},
+        },
+    )
+    assert "Oldest overdue:" in headline_ov
+    assert "87 days" in headline_ov
+    assert "Top " not in headline_ov

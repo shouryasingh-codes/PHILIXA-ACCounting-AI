@@ -54,7 +54,7 @@ class Reports(unittest.TestCase):
         self.assertEqual(result['rows'],[['["10", "20"]']])
     def test_pr2_all_nine_formatters_empty_envelope_and_csv_safety(self):
         from app.services.tally.tally_mcp_reports import _fmt_inr_indian, FORMAT_VERSION
-        self.assertEqual(FORMAT_VERSION,'v2')
+        self.assertEqual(FORMAT_VERSION,'v3')
         with self.assertRaises(ValueError):_fmt_inr_indian('-100',show_sign='minus')
         self.assertEqual(_fmt_inr_indian('(-)385270',show_sign='drcr'),'₹3,85,270.00 Dr')
         # Empty ENVELOPE: null -> 0 rows
@@ -106,5 +106,34 @@ class Reports(unittest.TestCase):
             for row in rep['rows']:
                 for cell in row:
                     self.assertFalse(str(cell).startswith('-'),f'Leading minus in {rep["title"]}: {cell}')
+
+    def test_pr42_uppercase_ledger_vouchers_day_book_and_gst_rounding(self):
+        # Actual live Tally UPPERCASE keys in get_ledger_vouchers + Opening row
+        lv_live=display(reply({'DATA':{'ROW':[
+            {'GUID':'g-1','DATE':'2-Nov-26','VOUCHER_TYPE':'Purchase','VOUCHER_NUMBER':'24',
+             'ALTERNATE_LEDGER':'Philixa GST TEST Purchase','PARTY_LEDGER':'TimeNet','AMOUNT':'384798','NARRATION':'ok'},
+            {'DATE':'1-Apr-26','VOUCHER_TYPE':'Opening','AMOUNT':'0'},
+        ]}}),'get_ledger_vouchers')
+        self.assertEqual(lv_live['columns'],['Date','Voucher type','Voucher no.','Particulars','Amount (Dr/Cr)','Narration','Ref GUID'])
+        self.assertEqual(lv_live['rows'][0],['2-Nov-26','Purchase','24','Philixa GST TEST Purchase','₹3,84,798.00 Cr','ok','g-1'])
+        self.assertEqual(lv_live['rows'][1],['1-Apr-26','Opening','','','₹0.00','',''])
+
+        # Day Book omits GUID & null VAT columns, formats Amount in INR commas
+        db=display(reply({'rows':[
+            {'GUID':'bad1cd58-1','DATE':'2-Nov-26','VOUCHER_TYPE':'Purchase','VOUCHER_NUMBER':'24',
+             'REFERENCE':'TVM/21-22/170','PARTY_LEDGER':'TimeNet','AMOUNT':'384798','NARRATION':'Philixa test',
+             'BUYER_TRN':None,'PLACE_OF_SUPPLY_EMIRATE':None},
+        ]}),'get_vouchers')
+        self.assertEqual(db['columns'],['Date','Voucher type','Voucher no.','Reference','Party','Amount','Narration'])
+        self.assertNotIn('GUID',db['columns'])
+        self.assertEqual(db['rows'][0],['2-Nov-26','Purchase','24','TVM/21-22/170','TimeNet','₹3,84,798.00','Philixa test'])
+
+        # IEEE-754 float artifact rounded cleanly to 2dp in GST liability summary
+        gst_flt=display(reply({'rows':[
+            {'ledgerName':'Input CGST','category':'input','matchMethod':'structural','closingBalance':'-900.8000000000001'},
+        ],'netTotal':'-61134.200000000004'}),'get_gst_liability_summary')
+        self.assertEqual(gst_flt['rows'][0][3],'₹900.80 Dr')
+        self.assertIn('Tally net total: ₹61,134.20 Dr.',gst_flt['note'])
+        self.assertNotIn('200000000004',gst_flt['note'])
 
 if __name__=='__main__':unittest.main()

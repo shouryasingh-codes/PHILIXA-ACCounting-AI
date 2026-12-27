@@ -208,7 +208,7 @@ async def call_gemini_json(system_prompt,user_content,schema=None,timeout_second
                     payload={'systemInstruction':{'parts':[{'text':system_prompt}]},'contents':[{'role':'user','parts':[{'text':user_content}]}],'generationConfig':config}
                     remaining=max(0.1,deadline-asyncio.get_running_loop().time())
                     if attempt_idx==1 and len(models_to_try)>1:
-                        attempt_timeout=min(remaining,max(6.0,timeout_seconds*0.55))
+                        attempt_timeout=min(remaining,max(5.0,min(8.0,timeout_seconds*0.45)))
                     elif attempt_idx<len(models_to_try):
                         attempt_timeout=min(remaining,max(4.5,remaining*0.6))
                     else:

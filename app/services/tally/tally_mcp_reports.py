@@ -3,11 +3,11 @@ import calendar
 import json
 import re
 from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from app.services.tally.tally_mcp import CONTRACTS
 from app.services.tally.tally_connector import TallyError
 
-FORMAT_VERSION = 'v2'
+FORMAT_VERSION = 'v3'
 
 LABELS = {
     'get_ledgers':'Ledger list', 'get_stock_items':'Stock item masters',
@@ -104,7 +104,7 @@ def _indian_group(digits: str) -> str:
     return ','.join(parts) + ',' + tail
 
 
-def _fmt_inr_indian(value, *, show_sign: str = 'drcr', min_decimals: int = 2) -> str:
+def _fmt_inr_indian(value, *, show_sign: str = 'drcr', min_decimals: int = 2, max_decimals: int | None = None) -> str:
     """Lossless pure-Decimal Indian INR formatter. Supports ONLY 'drcr' and 'abs' (CSV-safe)."""
     if show_sign not in ('drcr', 'abs'):
         raise ValueError("show_sign must be 'drcr' or 'abs'")
@@ -134,10 +134,13 @@ def _fmt_inr_indian(value, *, show_sign: str = 'drcr', min_decimals: int = 2) ->
     if not dec.is_finite():
         raise TallyError('Report amount invalid.')
     exp = dec.as_tuple().exponent
-    precision = max(min_decimals, -exp if isinstance(exp, int) and exp < 0 else 0)
+    raw_prec = -exp if isinstance(exp, int) and exp < 0 else 0
+    precision = max(min_decimals, raw_prec)
+    if max_decimals is not None:
+        precision = max(min_decimals, min(precision, int(max_decimals)))
     abs_dec = dec.copy_abs()
     quant = Decimal(1).scaleb(-precision)
-    abs_str = format(abs_dec.quantize(quant), f'.{precision}f') if precision > 0 else format(abs_dec.to_integral_value(), 'f')
+    abs_str = format(abs_dec.quantize(quant, rounding=ROUND_HALF_UP), f'.{precision}f') if precision > 0 else format(abs_dec.to_integral_value(rounding=ROUND_HALF_UP), 'f')
     if '.' in abs_str:
         int_part, frac_part = abs_str.split('.', 1)
         formatted = f'₹{_indian_group(int_part)}.{frac_part}'
@@ -146,6 +149,21 @@ def _fmt_inr_indian(value, *, show_sign: str = 'drcr', min_decimals: int = 2) ->
     if show_sign == 'abs' or dec == 0:
         return formatted
     return f'{formatted} Dr' if dec < 0 else f'{formatted} Cr'
+
+
+def _ci_get(row: dict, *keys: str):
+    """Case-insensitive dict lookup handling Tally UPPERCASE and camelCase/snake_case MCP keys."""
+    if not isinstance(row, dict):
+        return None
+    for k in keys:
+        if k in row and row[k] is not None:
+            return row[k]
+    lower_map = {str(k).casefold(): v for k, v in row.items()}
+    for k in keys:
+        v = lower_map.get(k.casefold())
+        if v is not None:
+            return v
+    return None
 
 
 def text(value):
@@ -429,13 +447,13 @@ def _parse_tax_liability(payload: dict, tool: str) -> dict:
         cat_lbl = _TAX_CATEGORY_LABELS.get(cat_raw.casefold(), cat_raw)
         mm_raw = text(r.get('matchMethod', '')).strip()
         mm_lbl = _TAX_MATCH_LABELS.get(mm_raw.casefold(), mm_raw)
-        bal_fmt = _fmt_inr_indian(r.get('closingBalance'), show_sign='drcr')
+        bal_fmt = _fmt_inr_indian(r.get('closingBalance'), show_sign='drcr', max_decimals=2)
         rows.append([text(r.get('ledgerName', '')).strip(), cat_lbl, mm_lbl, bal_fmt])
     notes: list[str] = []
     if payload.get('note'):
         notes.append(str(payload['note']).strip())
     if payload.get('netTotal') is not None and payload.get('netTotal') != '':
-        net_fmt = _fmt_inr_indian(payload['netTotal'], show_sign='drcr')
+        net_fmt = _fmt_inr_indian(payload['netTotal'], show_sign='drcr', max_decimals=2)
         notes.append(f'Tally net total: {net_fmt}.')
     return {
         'title': LABELS[tool],
@@ -572,17 +590,48 @@ def _parse_ledger_vouchers(raw_rows: list, tool: str) -> dict:
     for r in raw_rows[:2000]:
         if not isinstance(r, dict):
             continue
-        particulars = text(r.get('alternate_ledger') or r.get('party_ledger') or '').strip()
+        particulars = text(_ci_get(r, 'alternate_ledger', 'party_ledger', 'particulars') or '').strip()
         full_rows.append([
-            _fmt_tally_yyyymmdd(text(r.get('date', ''))),
-            text(r.get('voucher_type', '')).strip(),
-            text(r.get('voucher_number', '')).strip(),
+            _fmt_tally_yyyymmdd(text(_ci_get(r, 'date') or '')),
+            text(_ci_get(r, 'voucher_type', 'vouchertypename') or '').strip(),
+            text(_ci_get(r, 'voucher_number', 'vouchernumber') or '').strip(),
             particulars,
-            _fmt_inr_indian(r.get('amount'), show_sign='drcr'),
-            text(r.get('narration', '')).strip(),
-            text(r.get('guid', '')).strip(),
+            _fmt_inr_indian(_ci_get(r, 'amount'), show_sign='drcr', max_decimals=2),
+            text(_ci_get(r, 'narration') or '').strip(),
+            text(_ci_get(r, 'guid') or '').strip(),
         ])
     keep_idx = [i for i in range(len(full_cols)) if any(r[i] != '' for r in full_rows)] or [0]
+    return {
+        'title': LABELS[tool],
+        'columns': [full_cols[i] for i in keep_idx],
+        'rows': [[r[i] for i in keep_idx] for r in full_rows],
+        'total_rows': len(raw_rows),
+        'truncated': len(raw_rows) > 2000,
+        'note': None,
+    }
+
+
+def _parse_day_book(raw_rows: list, tool: str) -> dict:
+    full_cols = ['Date', 'Voucher type', 'Voucher no.', 'Reference', 'Party', 'Amount', 'Narration']
+    optional_idx = {2, 3, 6}
+    full_rows: list[list[str]] = []
+    for r in raw_rows[:2000]:
+        if not isinstance(r, dict):
+            continue
+        amt_raw = _ci_get(r, 'amount')
+        amt_fmt = _fmt_inr_indian(amt_raw, show_sign='abs', max_decimals=2) if amt_raw not in (None, '') else ''
+        full_rows.append([
+            _fmt_tally_yyyymmdd(text(_ci_get(r, 'date') or '')),
+            text(_ci_get(r, 'voucher_type', 'vouchertypename') or '').strip(),
+            text(_ci_get(r, 'voucher_number', 'vouchernumber') or '').strip(),
+            text(_ci_get(r, 'reference', 'reference_no') or '').strip(),
+            text(_ci_get(r, 'party_ledger', 'party_name', 'partyledgername') or '').strip(),
+            amt_fmt,
+            text(_ci_get(r, 'narration') or '').strip(),
+        ])
+    if not full_rows:
+        return _empty_report(tool, note='Tally reported no vouchers for the selected period.')
+    keep_idx = [i for i in range(len(full_cols)) if i not in optional_idx or any(r[i] != '' for r in full_rows)]
     return {
         'title': LABELS[tool],
         'columns': [full_cols[i] for i in keep_idx],
@@ -679,6 +728,14 @@ def display(result, tool, *, arguments=None):
     if tool == 'get_ledger_vouchers' and isinstance(payload, dict) and isinstance(payload.get('DATA'), dict) and 'ROW' in payload['DATA']:
         lv_raw = _as_list(payload['DATA']['ROW'])
         return _parse_ledger_vouchers(lv_raw, tool)
+
+    if tool == 'get_vouchers':
+        if isinstance(payload, list):
+            return _parse_day_book(payload, tool)
+        if isinstance(payload, dict) and isinstance(payload.get('rows'), list):
+            return _parse_day_book(payload['rows'], tool)
+        if isinstance(payload, dict) and isinstance(payload.get('DATA'), dict) and 'ROW' in payload['DATA']:
+            return _parse_day_book(_as_list(payload['DATA']['ROW']), tool)
 
     rows = None
     if isinstance(payload, list):

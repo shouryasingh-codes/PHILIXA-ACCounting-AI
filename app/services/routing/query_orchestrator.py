@@ -272,6 +272,14 @@ def _format_analytics_response(
             period_tag = f" ({period_str})" if period_str else ""
             if len(rows) == 1 and (primary_m == "avg_rate" or any(f.field == label_dim for f in query.filters)):
                 headline = f"**{company_name}**{period_tag} — {match_prefix}**{top_label}** ({_METRIC_LABELS.get(primary_m, primary_m)}): **{top_val}**."
+            elif query.dataset == "bills_outstanding" and query.order_by == "overdue_days":
+                ov_days = top.get("overdue_days")
+                ov_days_txt = f"{ov_days} days · " if ov_days not in (None, "") else ""
+                amt_val = _format_cell("total_amount", top.get("total_amount"), True) if "total_amount" in top else top_val
+                amt_tot = f" · Total ({len(rows)} rows): **{_format_cell('total_amount', totals['total_amount'], True)}**" if len(rows) > 1 and "total_amount" in totals else ""
+                headline = f"**{company_name}**{period_tag} — {match_prefix}Oldest overdue: **{top_label}** ({ov_days_txt}**{amt_val}**){amt_tot}."
+            elif query.dataset == "bills_outstanding" and query.order_by in ("overdue_amount", "total_amount"):
+                headline = f"**{company_name}**{period_tag} — {match_prefix}Largest overdue: **{top_label}** (**{top_val}**){extra}."
             else:
                 headline = f"**{company_name}**{period_tag} — {match_prefix}Top **{top_label}**: **{top_val}**{extra}."
 
@@ -583,7 +591,7 @@ async def run_analytics_query(
                     top_map = {str(c).strip(): str(v).strip() for c, v in zip(m_cols, top_r) if str(v).strip()}
                     party_val = top_map.get("PARTYLEDGERNAME") or top_map.get("Party") or top_map.get("PARTYNAME") or "Purchase entry"
                     date_val = _parse_row_date(top_r) or "N/A"
-                    amt_val = top_map.get("AMOUNT") or top_map.get("TOTAL") or ""
+                    amt_val = top_map.get("AMOUNT") or top_map.get("Amount") or top_map.get("TOTAL") or ""
                     tag_lbl = "Earliest" if planned_query.order_dir == "asc" else "Latest"
                     amt_note = f" (**{amt_val}**)" if amt_val else ""
                     return {

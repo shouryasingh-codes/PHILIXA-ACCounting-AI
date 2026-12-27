@@ -805,6 +805,15 @@ async def resolve_entities(
                     resolutions.append({"field": flt.field, "query": flt.value, "matched": resolved_grp})
                 updated_filters.append(flt.model_copy(update={"value": resolved_grp or flt.value}))
                 continue
+            if flt.op == "in" and flt.values:
+                resolved_grps: list[str] = []
+                for raw_v in flt.values:
+                    resolved_grp = await _resolve_ledger_group(ro_db, raw_v)
+                    if resolved_grp and resolved_grp.casefold() != raw_v.strip().casefold():
+                        resolutions.append({"field": flt.field, "query": raw_v, "matched": resolved_grp})
+                    resolved_grps.append(resolved_grp or raw_v)
+                updated_filters.append(flt.model_copy(update={"values": list(dict.fromkeys(resolved_grps))}))
+                continue
         table = table_by_field.get(flt.field)
         if not table or flt.op not in ("eq", "in"):
             updated_filters.append(flt)
@@ -953,6 +962,33 @@ async def get_company_gst_profile_warehouse(
             "books_from": wm.books_from.isoformat() if wm.books_from else None,
             "gst_registrations": wm.gst_registrations or [],
         }
+
+
+async def get_known_ledger_groups_warehouse(
+    organization_id: str,
+    company_id: str,
+    limit: int = 15,
+) -> list[str]:
+    """Return distinct non-empty ledger parent_group names under FORCE RLS for router grounding."""
+    try:
+        lim = max(1, min(50, int(limit)))
+        async with analytics_session(organization_id, company_id) as ro_db:
+            wm = await ro_db.scalar(select(TallySyncWatermark))
+            if wm is None or (wm.masters_synced_at is None and wm.last_synced_at is None):
+                return []
+            rows = (
+                await ro_db.execute(
+                    text(
+                        "SELECT DISTINCT parent_group FROM dim_tally_ledgers "
+                        "WHERE is_deleted = FALSE AND parent_group IS NOT NULL AND TRIM(parent_group) != '' "
+                        "ORDER BY parent_group ASC LIMIT :lim"
+                    ),
+                    {"lim": lim},
+                )
+            ).all()
+            return [str(r[0]).strip() for r in rows if r and r[0] and str(r[0]).strip()]
+    except Exception:
+        return []
 
 
 async def resolve_ledger_fuzzy(

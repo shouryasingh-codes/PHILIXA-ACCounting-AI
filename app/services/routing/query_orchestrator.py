@@ -342,11 +342,16 @@ def _format_analytics_response(
             else:
                 headline = f"**{company_name}**{period_tag} — {match_prefix}Top **{top_label}**: **{top_val}**{extra}."
 
+    excl_gst_metrics = {"total_spend", "total_sales", "total_amount", "avg_rate"}
+    is_excl_gst_ds = query.dataset in ("purchase_items", "sales_items")
     if query.dataset == "company_profile":
         headers = [_DIM_LABELS.get(d, d) for d in dims]
         table_rows = [[_format_cell(d, row.get(d), False) for d in dims] for row in rows]
     else:
-        headers = [_DIM_LABELS.get(d, d) for d in dims] + [_METRIC_LABELS.get(m, m) for m in metrics]
+        headers = [_DIM_LABELS.get(d, d) for d in dims] + [
+            f"{_METRIC_LABELS.get(m, m)} (excl. GST)" if (is_excl_gst_ds and m in excl_gst_metrics) else _METRIC_LABELS.get(m, m)
+            for m in metrics
+        ]
         table_rows = [
             [_format_cell(d, row.get(d), False) for d in dims] + [_format_cell(m, row.get(m), True) for m in metrics]
             for row in rows
@@ -359,8 +364,14 @@ def _format_analytics_response(
         note_parts.append("Alag units (e.g. bags vs Nos) ko kabhi mix/add nahi kiya gaya.")
     if any(r.get("gst_rate") is None for r in rows) and "gst_rate" in dims:
         note_parts.append("'N/A' un items ke liye hai jinki Tally master mein item-level GST rate set nahi thi.")
+    if is_excl_gst_ds:
+        note_parts.append("Amounts taxable value (excl. GST) hain; GST-inclusive invoice/party totals ke liye Vouchers ya Ledger Balance dekhein.")
+    if query.dataset == "bills_outstanding" and exec_result.get("has_assumed_due_date"):
+        note_parts.append("Jahan Tally mein credit period (due date) blank tha, wahan voucher date ko On-Demand due date mana gaya hai.")
 
     title = _DATASET_TITLES.get(query.dataset, "Tally Analytics")
+    if is_excl_gst_ds:
+        title = f"{title} (excl. GST)"
     report_payload = {
         "company": company_name,
         "title": title,

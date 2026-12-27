@@ -332,17 +332,38 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
         },
     },
     "bills_outstanding": {
-        "from_sql": "fact_tally_voucher_ledgers vl JOIN fact_tally_vouchers v ON v.id = vl.voucher_id",
+        "cte_sql": (
+            "WITH bill_meta AS (\n"
+            "  SELECT vl.ledger_name, vl.bill_ref_name,\n"
+            "         MIN(v.voucher_date) AS bill_date,\n"
+            "         COALESCE(\n"
+            "           MAX(vl.due_date),\n"
+            "           MIN(CASE WHEN LOWER(COALESCE(vl.bill_type, '')) = 'new ref' THEN v.voucher_date END),\n"
+            "           MIN(v.voucher_date)\n"
+            "         ) AS effective_due_date,\n"
+            "         BOOL_OR(vl.due_date IS NULL AND LOWER(COALESCE(vl.bill_type, '')) = 'new ref') AS has_assumed_due_date\n"
+            "  FROM fact_tally_voucher_ledgers vl\n"
+            "  JOIN fact_tally_vouchers v ON v.id = vl.voucher_id\n"
+            "  WHERE v.is_cancelled = FALSE AND v.is_optional = FALSE AND v.is_deleted = FALSE\n"
+            "    AND vl.bill_ref_name IS NOT NULL\n"
+            "  GROUP BY vl.ledger_name, vl.bill_ref_name\n"
+            ")"
+        ),
+        "from_sql": (
+            "fact_tally_voucher_ledgers vl "
+            "JOIN fact_tally_vouchers v ON v.id = vl.voucher_id "
+            "JOIN bill_meta bm ON bm.ledger_name = vl.ledger_name AND bm.bill_ref_name = vl.bill_ref_name"
+        ),
         "base_where": (
             "v.is_cancelled = FALSE AND v.is_optional = FALSE AND v.is_deleted = FALSE "
             "AND vl.bill_ref_name IS NOT NULL"
         ),
-        "date_col": "v.voucher_date",
+        "date_col": "bm.bill_date",
         "supports_unit_split": False,
         "metrics": {
             "total_amount": "ABS(COALESCE(SUM(vl.amount), 0))",
             "overdue_amount": (
-                "ABS(COALESCE(SUM(CASE WHEN vl.due_date IS NOT NULL AND vl.due_date < :today_date "
+                "ABS(COALESCE(SUM(CASE WHEN bm.effective_due_date < :today_date "
                 "THEN vl.amount ELSE 0 END), 0))"
             ),
             "voucher_count": "COUNT(DISTINCT vl.voucher_id)",
@@ -351,8 +372,8 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
             "party_name": "vl.ledger_name",
             "bill_ref": "vl.bill_ref_name",
             "ledger_group": "COALESCE(vl.ledger_group, 'Unassigned')",
-            "voucher_date": "TO_CHAR(v.voucher_date, 'YYYY-MM-DD')",
-            "month": "TO_CHAR(v.voucher_date, 'YYYY-MM')",
+            "voucher_date": "TO_CHAR(bm.bill_date, 'YYYY-MM-DD')",
+            "month": "TO_CHAR(bm.bill_date, 'YYYY-MM')",
         },
         "filters": {
             "party_name": "LOWER(vl.ledger_name)",
@@ -545,6 +566,9 @@ def compile_semantic_query(
         select_parts.append(f"{expr} AS {alias}")
         valid_order_aliases[m] = alias
 
+    if query.dataset == "bills_outstanding":
+        select_parts.append("BOOL_OR(bm.has_assumed_due_date) AS _meta_has_assumed_due_date")
+
     where_parts: list[str] = [spec["base_where"]]
     params: dict[str, Any] = {}
 
@@ -602,15 +626,22 @@ def compile_semantic_query(
 
     params["limit_n"] = int(query.limit)
 
-    sql_lines = [
+    sql_lines: list[str] = []
+    if spec.get("cte_sql"):
+        sql_lines.append(spec["cte_sql"])
+    sql_lines.extend([
         f"SELECT {', '.join(select_parts)}",
         f"FROM {spec['from_sql']}",
         f"WHERE {' AND '.join(where_parts)}",
-    ]
+    ])
     if group_parts:
         sql_lines.append(f"GROUP BY {', '.join(group_parts)}")
     order_clause = f"ORDER BY {order_alias} {order_dir} NULLS LAST"
     if order_key == "voucher_date" and spec["date_col"] is not None:
+        for tie_m in ("total_spend", "total_sales", "total_amount", "closing_value", "closing_balance", "overdue_amount"):
+            if tie_m in valid_order_aliases and tie_m != order_key:
+                order_clause += f", {valid_order_aliases[tie_m]} {order_dir} NULLS LAST"
+                break
         order_clause += f", MAX(v.alter_id) {order_dir}"
     elif order_key in QTY_METRICS:
         for tie_m in ("total_spend", "total_sales", "total_amount", "closing_value"):
@@ -827,8 +858,11 @@ async def execute_semantic_query(
     rows: list[dict[str, Any]] = []
     metric_totals: dict[str, Decimal] = {m: Decimal("0") for m in resolved_query.metrics if m not in ("avg_rate",)}
     units_seen: set[str] = set()
+    has_assumed_due_date = False
 
     for r in raw_rows:
+        if r.get("_meta_has_assumed_due_date"):
+            has_assumed_due_date = True
         item: dict[str, Any] = {}
         for d in eff_dims:
             val = r[f"dim_{d}"]
@@ -859,7 +893,7 @@ async def execute_semantic_query(
             continue
         safe_totals[m] = str(total_val)
 
-    return {
+    out_exec: dict[str, Any] = {
         "warehouse_ready": True,
         "needs_clarification": False,
         "entity_resolutions": resolutions,
@@ -877,6 +911,9 @@ async def execute_semantic_query(
             "last_voucher_alter_id": wm.last_voucher_alter_id,
         },
     }
+    if resolved_query.dataset == "bills_outstanding":
+        out_exec["has_assumed_due_date"] = has_assumed_due_date
+    return out_exec
 
 
 async def get_company_gst_profile_warehouse(

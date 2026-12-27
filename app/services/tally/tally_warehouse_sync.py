@@ -40,6 +40,63 @@ IST = ZoneInfo("Asia/Kolkata")
 _QTY_UNIT_RE = re.compile(r"^\s*([+-]?[\d,]+(?:\.\d+)?)\s*(.*?)\s*$")
 _NUM_RE = re.compile(r"([+-]?[\d,]+(?:\.\d+)?)")
 _DAYS_RE = re.compile(r"^\s*(\d+)\s*days?\s*$", re.IGNORECASE)
+_GSTIN_CLEAN_RE = re.compile(r"^[A-Z0-9]{15}$")
+_GST_STATE_CODES: dict[str, str] = {
+    "01": "Jammu & Kashmir",
+    "02": "Himachal Pradesh",
+    "03": "Punjab",
+    "04": "Chandigarh",
+    "05": "Uttarakhand",
+    "06": "Haryana",
+    "07": "Delhi",
+    "08": "Rajasthan",
+    "09": "Uttar Pradesh",
+    "10": "Bihar",
+    "11": "Sikkim",
+    "12": "Arunachal Pradesh",
+    "13": "Nagaland",
+    "14": "Manipur",
+    "15": "Mizoram",
+    "16": "Tripura",
+    "17": "Meghalaya",
+    "18": "Assam",
+    "19": "West Bengal",
+    "20": "Jharkhand",
+    "21": "Odisha",
+    "22": "Chhattisgarh",
+    "23": "Madhya Pradesh",
+    "24": "Gujarat",
+    "25": "Daman and Diu",
+    "26": "Dadra and Nagar Haveli and Daman and Diu",
+    "27": "Maharashtra",
+    "28": "Andhra Pradesh (Old)",
+    "29": "Karnataka",
+    "30": "Goa",
+    "31": "Lakshadweep",
+    "32": "Kerala",
+    "33": "Tamil Nadu",
+    "34": "Puducherry",
+    "35": "Andaman and Nicobar Islands",
+    "36": "Telangana",
+    "37": "Andhra Pradesh",
+    "38": "Ladakh",
+    "97": "Other Territory",
+    "99": "Centre Jurisdiction",
+}
+
+
+def _sanitize_gstin(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", str(raw)).upper()[:32]
+    return cleaned or None
+
+
+def _derive_state_from_gstin(gstin: str | None) -> str | None:
+    cleaned = _sanitize_gstin(gstin)
+    if not cleaned or not _GSTIN_CLEAN_RE.match(cleaned):
+        return None
+    return _GST_STATE_CODES.get(cleaned[:2])
 
 
 def _utcnow() -> datetime:
@@ -231,13 +288,14 @@ def _classify_party_group(parent_group: str | None, group_ancestry: dict[str, se
 
 def _extract_ledger_gstin(node: Any) -> str | None:
     direct = value(node, "PHILIXALEDGERGSTIN") or value(node, "PARTYGSTIN") or value(node, "GSTIN")
-    if direct:
-        return direct.strip()[:32]
+    cleaned = _sanitize_gstin(direct)
+    if cleaned:
+        return cleaned
     reg_entries = node.findall("LEDGSTREGDETAILS.LIST")
     for entry in reversed(reg_entries):
-        gstin = value(entry, "GSTIN")
+        gstin = _sanitize_gstin(value(entry, "GSTIN"))
         if gstin:
-            return gstin.strip()[:32]
+            return gstin
     return None
 
 
@@ -285,6 +343,8 @@ def normalize_ledger_xml(node: Any, group_ancestry: dict[str, set[str]] | None =
         if bal_match
         else Decimal("0.00")
     )
+    gstin = _extract_ledger_gstin(node)
+    state = _extract_ledger_state(node) or _derive_state_from_gstin(gstin)
     return {
         "guid": guid[:250],
         "master_id": _node_optional_int(node, "PHILIXAMASTERID", "MASTERID"),
@@ -292,9 +352,9 @@ def normalize_ledger_xml(node: Any, group_ancestry: dict[str, set[str]] | None =
         "name": ledger_name[:255],
         "parent_group": parent_group[:255] if parent_group else None,
         "group_lineage": _format_group_lineage(parent_group, ancestry),
-        "gstin": _extract_ledger_gstin(node),
+        "gstin": gstin,
         "gst_registration_type": _extract_ledger_gst_reg_type(node),
-        "state": _extract_ledger_state(node),
+        "state": state,
         "closing_balance": str(closing_bal),
         "is_supplier": is_supplier,
         "is_customer": is_customer,
@@ -479,7 +539,7 @@ def extract_company_gst_profile(catalog: dict[str, Any], company_name: str) -> d
         company_state = (value(company_node, "STATENAME") or value(company_node, "STATE") or "").strip()[:100] or None
         company_country = (value(company_node, "COUNTRYNAME") or "").strip()[:100] or None
         books_from = _parse_tally_date(value(company_node, "BOOKSFROM") or value(company_node, "STARTINGFROM"))
-        co_gst = (value(company_node, "CMPGSTAXNUMBER") or value(company_node, "GSTIN") or value(company_node, "GSTREGNUMBER")).strip()[:32]
+        co_gst = _sanitize_gstin(value(company_node, "CMPGSTAXNUMBER") or value(company_node, "GSTIN") or value(company_node, "GSTREGNUMBER"))
         if co_gst:
             direct_co_gstin = co_gst
 
@@ -487,10 +547,10 @@ def extract_company_gst_profile(catalog: dict[str, Any], company_name: str) -> d
     seen_units: set[str] = set()
     for unit in catalog.get("tax_units") or []:
         u_name = (name(unit) or "").strip() or "Registration"
-        gstin = (value(unit, "GSTREGNUMBER") or value(unit, "GSTIN") or "").strip()[:32]
+        gstin = _sanitize_gstin(value(unit, "GSTREGNUMBER") or value(unit, "GSTIN"))
         if not gstin:
             continue
-        u_state = (value(unit, "STATENAME") or value(unit, "STATE") or "").strip()[:100] or None
+        u_state = (value(unit, "STATENAME") or value(unit, "STATE") or "").strip()[:100] or _derive_state_from_gstin(gstin)
         reg_type = (value(unit, "GSTREGISTRATIONTYPE") or "").strip()[:64] or None
         dedup_key = f"{u_name.casefold()}::{gstin.casefold()}"
         if dedup_key in seen_units:
@@ -518,9 +578,15 @@ def extract_company_gst_profile(catalog: dict[str, Any], company_name: str) -> d
 
 
 def _parse_due_date(bill_node: Any, vdate: date) -> str | None:
-    raw = value(bill_node, "BILLCREDITPERIOD") or value(bill_node, "DUECREDITPERIOD")
+    raw = (
+        value(bill_node, "BILLCREDITPERIOD")
+        or value(bill_node, "DUECREDITPERIOD")
+        or value(bill_node, "DUEDATE")
+    ).strip()
     if not raw:
         return None
+    if raw.casefold() in ("on demand", "on-demand"):
+        return vdate.isoformat()
     parsed_date = _parse_tally_date(raw)
     if parsed_date is not None:
         return parsed_date.isoformat()
@@ -961,9 +1027,9 @@ async def upsert_warehouse_delta(
                     "name": row["name"],
                     "parent_group": row.get("parent_group"),
                     "group_lineage": row.get("group_lineage"),
-                    "gstin": row.get("gstin"),
+                    "gstin": _sanitize_gstin(row.get("gstin")),
                     "gst_registration_type": row.get("gst_registration_type"),
-                    "state": row.get("state"),
+                    "state": (row.get("state") or "").strip()[:100] or _derive_state_from_gstin(row.get("gstin")),
                     "closing_balance": Decimal(str(row.get("closing_balance") or "0.00")),
                     "is_supplier": bool(row.get("is_supplier")),
                     "is_customer": bool(row.get("is_customer")),

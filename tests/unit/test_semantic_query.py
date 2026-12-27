@@ -219,7 +219,7 @@ def test_compile_analytics_spec_and_multi_turn_patch():
         limit=5,
     )
     sql_latest, _, _, _ = compile_semantic_query(q_latest)
-    assert "ORDER BY dim_voucher_date DESC NULLS LAST, MAX(v.alter_id) DESC" in sql_latest
+    assert "ORDER BY dim_voucher_date DESC NULLS LAST, met_total_spend DESC NULLS LAST, MAX(v.alter_id) DESC" in sql_latest
 
 
 def test_phase2_company_profile_ledger_metadata_and_lineage_compilation():
@@ -984,3 +984,232 @@ async def test_sync_tick_skips_periodic_snapshot_when_tally_closed(monkeypatch):
 
     await tally_sync.sync_tick({})
     capture_mock.assert_not_called()
+
+
+def test_pr1_gstin_sanitize_state_derivation_and_due_date():
+    import xml.etree.ElementTree as ET
+    from datetime import date
+    from app.services.tally import tally_warehouse_sync as ws
+
+    assert ws._sanitize_gstin(": 08AAACJ1234A1Z5 ") == "08AAACJ1234A1Z5"
+    assert ws._sanitize_gstin("  :  ") is None
+    assert ws._derive_state_from_gstin("32AACCT0612L1ZP") == "Kerala"
+    assert ws._derive_state_from_gstin(": 08AAACJ1234A1Z5") == "Rajasthan"
+    assert ws._derive_state_from_gstin("INVALID") is None
+
+    led = ET.fromstring(
+        "<LEDGER><GUID>g1</GUID><NAME>TimeNet</NAME><PARENT>Sundry Creditors</PARENT>"
+        "<PARTYGSTIN>: 32AACCT0612L1ZP</PARTYGSTIN><CLOSINGBALANCE>-100</CLOSINGBALANCE></LEDGER>"
+    )
+    norm = ws.normalize_ledger_xml(led)
+    assert norm["gstin"] == "32AACCT0612L1ZP"
+    assert norm["state"] == "Kerala"
+
+    led_explicit = ET.fromstring(
+        "<LEDGER><GUID>g2</GUID><NAME>Override</NAME><PARENT>Sundry Creditors</PARENT>"
+        "<PARTYGSTIN>32AACCT0612L1ZP</PARTYGSTIN><STATENAME>Maharashtra</STATENAME></LEDGER>"
+    )
+    assert ws.normalize_ledger_xml(led_explicit)["state"] == "Maharashtra"
+
+    vdate = date(2026, 11, 2)
+    assert ws._parse_due_date(ET.fromstring("<B><BILLCREDITPERIOD>On Demand</BILLCREDITPERIOD></B>"), vdate) == "2026-11-02"
+    assert ws._parse_due_date(ET.fromstring("<B><BILLCREDITPERIOD>0 Days</BILLCREDITPERIOD></B>"), vdate) == "2026-11-02"
+    assert ws._parse_due_date(ET.fromstring("<B><DUEDATE>20261202</DUEDATE></B>"), vdate) == "2026-12-02"
+    assert ws._parse_due_date(ET.fromstring("<B></B>"), vdate) is None
+
+
+def test_pr1_bills_outstanding_cte_and_excl_gst_headers():
+    from datetime import date
+    from app.services.routing.query_orchestrator import _METRIC_LABELS, _format_analytics_response
+    from app.services.tally.semantic_query import SemanticQuery, compile_semantic_query
+
+    q_bills = SemanticQuery(
+        dataset="bills_outstanding",
+        metrics=["total_amount", "overdue_amount", "voucher_count"],
+        dimensions=["party_name", "bill_ref"],
+        from_date="2026-10-01",
+        to_date="2026-12-27",
+    )
+    sql, params, dims, _ = compile_semantic_query(q_bills, today_date="2026-12-27")
+    assert "WITH bill_meta AS (" in sql
+    assert "effective_due_date" in sql
+    assert "bm.bill_date >= :from_date" in sql
+    assert "BOOL_OR(bm.has_assumed_due_date) AS _meta_has_assumed_due_date" in sql
+    assert isinstance(params["today_date"], date)
+    assert params["today_date"] == date(2026, 12, 27)
+    assert dims == ["party_name", "bill_ref"]
+
+    _, bill_report = _format_analytics_response(
+        "Philixa Test",
+        q_bills,
+        {
+            "rows": [{"party_name": "TimeNet", "bill_ref": "INV-1", "total_amount": "100", "overdue_amount": "100", "voucher_count": "1"}],
+            "dimensions": ["party_name", "bill_ref"],
+            "metrics": ["total_amount", "overdue_amount", "voucher_count"],
+            "totals": {},
+            "has_assumed_due_date": True,
+            "watermark": {"last_synced_at": "2026-12-27T10:00:00+05:30", "last_voucher_alter_id": 1},
+        },
+    )
+    assert "On-Demand due date" in (bill_report["note"] or "")
+
+    assert _METRIC_LABELS["avg_rate"] == "Avg Rate"
+    q_pur = SemanticQuery(dataset="purchase_items", metrics=["total_spend", "avg_rate"], dimensions=["item_name"])
+    _, pur_report = _format_analytics_response(
+        "Philixa Test",
+        q_pur,
+        {
+            "rows": [{"item_name": "Monitor", "total_spend": "91200.00", "avg_rate": "7600.00"}],
+            "dimensions": ["item_name"],
+            "metrics": ["total_spend", "avg_rate"],
+            "totals": {"total_spend": "91200.00"},
+            "watermark": {"last_synced_at": "2026-12-27T10:00:00+05:30", "last_voucher_alter_id": 1},
+        },
+    )
+    assert pur_report["title"] == "Purchase Analytics (excl. GST)"
+    assert pur_report["columns"] == ["Item", "Total Spend (excl. GST)", "Avg Rate (excl. GST)"]
+    assert "taxable value (excl. GST)" in (pur_report["note"] or "")
+
+
+@pytest.mark.asyncio
+async def test_pr1_sync_tick_post_rollback_backoff_and_kw_timeout(monkeypatch):
+    import json
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.database import session as db_session
+    from app.services.tally import tally_bridge, tally_sync
+    from app.services.tally.tally_connector import TallyError
+
+    # kw-only timeout_seconds must not leak into Redis job JSON
+    captured_job = {}
+    fake_pipe = SimpleNamespace(
+        rpush=lambda *a: None,
+        expire=lambda *a: None,
+        execute=AsyncMock(),
+    )
+    @asynccontextmanager
+    async def _fake_pipeline(transaction=True):
+        yield fake_pipe
+    async def _fake_set(k, v, ex=None):
+        if k.startswith("tally:job:"):
+            captured_job["payload"] = json.loads(v)
+            captured_job["ex"] = ex
+    fake_redis_bridge = SimpleNamespace(
+        exists=AsyncMock(return_value=1),
+        set=_fake_set,
+        pipeline=_fake_pipeline,
+        blpop=AsyncMock(return_value=(b"k", json.dumps({"data": {"ok": True}}).encode())),
+        delete=AsyncMock(),
+        aclose=AsyncMock(),
+    )
+    monkeypatch.setattr(tally_bridge, "get_redis_client", AsyncMock(return_value=fake_redis_bridge))
+    dev = SimpleNamespace(id="d1", organization_id="org1", credential_hash="h1")
+    await tally_bridge.request_job(dev, "stock", timeout_seconds=8, company="Co", identity="id1")
+    assert "timeout_seconds" not in captured_job["payload"]
+    assert captured_job["ex"] == 15
+
+    # Post-rollback MissingGreenlet safety + exponential backoff
+    tally_sync._SNAPSHOT_COOLDOWN_UNTIL.clear()
+    tally_sync._SNAPSHOT_FAIL_COUNTS.clear()
+
+    class _ExpiredCompany:
+        def __init__(self):
+            self.id = "c-exp"
+            self.enabled = True
+            self.device_id = "d1"
+            self.refresh_requested = False
+            self.expired = False
+        def __getattribute__(self, name):
+            if name == "id" and object.__getattribute__(self, "expired"):
+                raise RuntimeError("MissingGreenlet simulated!")
+            return object.__getattribute__(self, name)
+
+    comp = _ExpiredCompany()
+    call_n = {"i": 0}
+    class _FakeDB:
+        async def __aenter__(self): return self
+        async def __aexit__(self, *a): return False
+        async def scalars(self, stmt):
+            call_n["i"] += 1
+            return SimpleNamespace(all=lambda: ["c-exp"] if call_n["i"] == 1 else [])
+        async def get(self, model, ident, populate_existing=False):
+            return comp if model is tally_sync.TallyReadCompany else None
+        async def rollback(self):
+            comp.expired = True
+        async def commit(self): pass
+
+    @asynccontextmanager
+    async def _fake_lock(_cid): yield True
+    fake_redis_ready = SimpleNamespace(
+        exists=AsyncMock(return_value=1),
+        get=AsyncMock(return_value=json.dumps({"tally_state": "available"})),
+        aclose=AsyncMock(),
+    )
+    monkeypatch.setattr(db_session, "AsyncSessionLocal", lambda: _FakeDB())
+    monkeypatch.setattr(tally_sync, "company_lock", _fake_lock)
+    monkeypatch.setattr(tally_sync, "capture_snapshot", AsyncMock(side_effect=TallyError("Helper read timeout")))
+    monkeypatch.setattr("app.core.redis.get_redis_client", AsyncMock(return_value=fake_redis_ready))
+
+    await tally_sync.sync_tick({})
+    assert tally_sync._SNAPSHOT_FAIL_COUNTS["c-exp"] == 1
+    assert "c-exp" in tally_sync._SNAPSHOT_COOLDOWN_UNTIL
+
+
+@pytest.mark.asyncio
+async def test_pr1_capture_snapshot_page_retry_and_stock_fastpath(monkeypatch):
+    import hashlib, json
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.services.tally import tally_stock, tally_sync
+    from app.services.tally.tally_connector import TallyError
+
+    comp = SimpleNamespace(id="c1", organization_id="org1", device_id="d1", name="Co", identity="id1", enabled=True)
+    dev = SimpleNamespace(id="d1", organization_id="org1", credential_hash="h1", revoked=False)
+    rec = [{"kind": "items", "row": "<STOCKITEM NAME='A'><BASEUNITS>Nos</BASEUNITS></STOCKITEM>"},
+           {"kind": "stock", "row": {"item": "A", "unit": "Nos", "raw_quantity": "1 Nos", "quantity": "1"}}]
+    h0 = hashlib.sha256(json.dumps(rec, sort_keys=True).encode()).hexdigest()
+    from zoneinfo import ZoneInfo
+    stamp = datetime.now(ZoneInfo("Asia/Kolkata")).date().isoformat()
+    manifest = {"company": "Co", "identity": "id1", "as_of": stamp, "generation": "gen1", "hashes": [h0],
+                "flags": {"non_gst": False, "cost_centres_enabled": False}, "collected_at": datetime.now(timezone.utc).isoformat()}
+    calls = []
+    async def _fake_op(db, c, kind, *, device=None, timeout_seconds=None, **params):
+        calls.append((kind, timeout_seconds))
+        if kind == "snapshot_start":
+            return manifest
+        if len([x for x in calls if x[0] == "snapshot_page"]) == 1:
+            raise TallyError("Helper read timeout; stock unknown.")
+        return {"generation": "gen1", "page": 0, "records": rec}
+
+    class _DB:
+        async def get(self, model, ident, populate_existing=False): return dev
+        async def refresh(self, obj): pass
+
+    monkeypatch.setattr(tally_sync, "operation", _fake_op)
+    out = await tally_sync.capture_snapshot(_DB(), comp)
+    assert out["items"][0]["item"] == "A"
+    assert calls == [("snapshot_start", 18), ("snapshot_page", 8), ("snapshot_page", 8)]
+
+    # Fast-path unit check
+    monkeypatch.setattr(tally_stock, "_read_warehouse_stock_fast", AsyncMock(return_value={
+        "company_id": "c1", "company": "Co", "status": "all",
+        "items": [{"item": "A", "quantity": "5", "unit": "Nos", "raw_quantity": "5 Nos"}],
+        "as_of": stamp, "data_source": "warehouse_rls",
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+        "last_synced_at": datetime.now(timezone.utc).isoformat(),
+    }))
+    monkeypatch.setattr(tally_stock, "resolve_scope", AsyncMock(return_value=[comp]))
+    monkeypatch.setattr(tally_stock, "read_complete_stock", AsyncMock(side_effect=AssertionError("must not hit Tally")))
+    monkeypatch.setattr(tally_sync, "saved_snapshot", AsyncMock(return_value=None))
+    class _StockDB:
+        async def get(self, model, ident): return dev
+        async def refresh(self, obj): pass
+    principal = SimpleNamespace(organization_id="org1", user_id="u1", role="owner")
+    parsed = SimpleNamespace(unsupported_reason=None, godown=None, company_scope="all", company_query=None,
+                             company_id=None, item_name="*", live_verify=False)
+    res = await tally_stock.read_stock(_StockDB(), principal, parsed)
+    assert res["data_source"] == "warehouse_rls"
+    assert res["coverage"]["warehouse_checked"] == 1
+    assert "Last synced warehouse stock" in res["response"]

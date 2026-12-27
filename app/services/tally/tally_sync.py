@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import os
 import secrets
 import time
 import uuid
@@ -20,6 +21,7 @@ from app.services.tally.tally_sync_protocol import deserialize_catalog, fingerpr
 logger = logging.getLogger(__name__)
 ACTIVE = ('queued','submitting','verification_pending')
 _SNAPSHOT_COOLDOWN_UNTIL: dict[str, float] = {}
+_SNAPSHOT_FAIL_COUNTS: dict[str, int] = {}
 
 
 async def _device_snapshot_ready(device_id: str | None) -> bool:
@@ -69,12 +71,12 @@ async def bound_device(db, company):
         raise TallyError('Helper revoked/unavailable.')
     return device
 
-async def operation(db, company, kind, *, device=None, **params):
+async def operation(db, company, kind, *, device=None, timeout_seconds: int | None = None, **params):
     from app.services.tally.tally_bridge import request_job
     from app.services.tally.tally_sync_protocol import execute_sync
     device=device if device is not None else await bound_device(db,company)
     if device:
-        return await request_job(device,kind,company=company.name,identity=company.identity,**params)
+        return await request_job(device,kind,timeout_seconds=timeout_seconds,company=company.name,identity=company.identity,**params)
     params.pop('action_id',None)
     return await execute_sync(kind,company=company.name,identity=company.identity,**params)
 
@@ -82,7 +84,7 @@ async def capture_snapshot(db, company):
     device=await bound_device(db,company)
     version=device.credential_hash if device else None
     stamp=datetime.now(ZoneInfo('Asia/Kolkata')).date().isoformat()
-    manifest=await operation(db,company,'snapshot_start',as_of=stamp)
+    manifest=await operation(db,company,'snapshot_start',timeout_seconds=18,as_of=stamp)
     if (manifest.get('company'),manifest.get('identity'),manifest.get('as_of'))!=(company.name,company.identity,stamp):
         raise TallyError('Snapshot company/date mismatch.')
     hashes=manifest.get('hashes')
@@ -92,7 +94,15 @@ async def capture_snapshot(db, company):
         catalog['groups'] = []
     stock=[];size=0
     for index,expected in enumerate(hashes):
-        reply=await operation(db,company,'snapshot_page',generation=manifest['generation'],page=index)
+        for attempt in range(2):
+            try:
+                reply=await operation(db,company,'snapshot_page',timeout_seconds=8,generation=manifest['generation'],page=index)
+                break
+            except (TimeoutError, TallyError) as exc:
+                is_timeout = isinstance(exc, TimeoutError) or 'timeout' in str(exc).casefold()
+                if attempt == 0 and is_timeout:
+                    continue
+                raise
         records=reply.get('records')
         if reply.get('generation')!=manifest['generation'] or reply.get('page')!=index or not isinstance(records,list):
             raise TallyError('Snapshot page mismatch.')
@@ -583,11 +593,20 @@ async def sync_tick(ctx):
                         if not await _device_snapshot_ready(company.device_id):
                             continue
                     try:
-                        async with asyncio.timeout(15):
+                        snap_timeout = max(15.0, min(45.0, float(os.getenv('PHILIXA_SYNC_SNAPSHOT_TIMEOUT_SECONDS', '30') or '30')))
+                    except ValueError:
+                        snap_timeout = 30.0
+                    try:
+                        async with asyncio.timeout(snap_timeout):
                             data=await capture_snapshot(db,company)
                         await publish_snapshot(db,company,data)
                         await db.commit()
-                        _SNAPSHOT_COOLDOWN_UNTIL.pop(company.id, None)
-                    except (TallyError, TimeoutError):
+                        _SNAPSHOT_COOLDOWN_UNTIL.pop(company_id, None)
+                        _SNAPSHOT_FAIL_COUNTS.pop(company_id, None)
+                    except (TallyError, TimeoutError) as exc:
                         await db.rollback()
-                        _SNAPSHOT_COOLDOWN_UNTIL[company.id] = time.monotonic() + 60.0
+                        fails = _SNAPSHOT_FAIL_COUNTS.get(company_id, 0) + 1
+                        _SNAPSHOT_FAIL_COUNTS[company_id] = fails
+                        backoff_s = min(300.0, 60.0 * (2 ** min(fails - 1, 3)))
+                        _SNAPSHOT_COOLDOWN_UNTIL[company_id] = time.monotonic() + backoff_s
+                        logger.warning('tally_sync_snapshot_failed company_id=%s fails=%d backoff_s=%.0f err_type=%s', company_id, fails, backoff_s, type(exc).__name__)

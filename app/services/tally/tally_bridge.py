@@ -12,10 +12,11 @@ logger = logging.getLogger(__name__)
 def digest(secret):
     return hashlib.sha256(secret.encode()).hexdigest()
 
-async def request_job(device, operation, **parameters):
+async def request_job(device, operation, *, timeout_seconds: int | None = None, **parameters):
     from app.services.tally.tally_sync_protocol import OPERATIONS
     if operation not in OPERATIONS:
         raise TallyError('Unsupported helper operation.')
+    eff_timeout = max(3, min(30, int(timeout_seconds))) if timeout_seconds is not None else 23
     redis = await get_redis_client()
     job_id = secrets.token_hex(16)
     started, outcome, error_detail = perf_counter(), 'error', ''
@@ -50,13 +51,13 @@ async def request_job(device, operation, **parameters):
             raise TallyError('Update Philixa Tally Connector (v8) for GST/discount purchases.')
         if operation.startswith('purchase_multi_') and not await redis.exists('tally:v7online:'+device.id):
             raise TallyError('Update Tally Connector (v7) for multi-item purchase. Saved pairing remains valid.')
-        await redis.set('tally:job:' + job_id, json.dumps(job), ex=30)
+        await redis.set('tally:job:' + job_id, json.dumps(job), ex=eff_timeout + 7)
         queue = ('tally:queue:v13:' if operation in ('alter_sync_delta','alter_guid_reconcile') else 'tally:queue:v12:' if operation.startswith('masters_') else 'tally:queue:v11:' if receipt_operation else 'tally:queue:v10:' if operation=='purchase_history_read' else 'tally:queue:v9:' if guarded else 'tally:queue:v8:' if operation.startswith('purchase_gst_') else 'tally:queue:v7:' if operation.startswith('purchase_multi_') else 'tally:queue:v6:' if operation.startswith('customer_ledger_') else 'tally:queue:v5:' if operation=='mcp_compile' else 'tally:queue:v4:' if operation.startswith('mcp_') else 'tally:queue:v3:' if operation.startswith('stock_count_') else 'tally:queue:' if operation in ('discover','stock') else 'tally:queue:v2:') + device.id
         async with redis.pipeline(transaction=True) as pipe:
             pipe.rpush(queue, json.dumps(job))
-            pipe.expire(queue, 40)
+            pipe.expire(queue, max(40, eff_timeout + 17))
             await pipe.execute()
-        result = await redis.blpop('tally:result:' + job_id, timeout=23)
+        result = await redis.blpop('tally:result:' + job_id, timeout=eff_timeout)
         if not result:
             raise TallyError('Helper read timeout; stock unknown.')
         data = json.loads(result[1])

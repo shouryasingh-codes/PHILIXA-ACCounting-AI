@@ -15,9 +15,11 @@ class EngineRequestError(Exception):
 
 
 class EngineTimeout(TimeoutError):
-    def __init__(self, diagnostic):
+    def __init__(self, diagnostic, provider='gemini'):
         self.diagnostic=diagnostic
-        super().__init__('Gemini request deadline exceeded')
+        self.provider=provider
+        label='Gemini' if provider=='gemini' else 'Groq' if provider=='groq' else 'AI'
+        super().__init__(f'{label} request deadline exceeded')
 
 
 async def start_transport():
@@ -148,6 +150,16 @@ def gemini_wire_schema(schema):
                 raise EngineRequestError('provider_schema_unsupported')
             return visit({**definitions[ref[8:]],**{k:v for k,v in node.items() if k!='$ref'}},(*trail,ref))
         result={k:visit(v,trail) for k,v in node.items() if k not in omitted}
+        t_val=node.get('type')
+        if isinstance(t_val,list) and 'null' in t_val:
+            non_null=[t for t in t_val if t!='null']
+            if len(non_null)==1:
+                if 'enum' in result and isinstance(result['enum'],list):
+                    branch={'type':non_null[0],'enum':[v for v in result['enum'] if v is not None]}
+                else:
+                    branch={k:v for k,v in result.items() if k!='type'}
+                    branch['type']=non_null[0]
+                return {'anyOf':[branch,{'type':'null'}]}
         if node.get('type')=='object' and node.get('properties'):
             result['required']=list(node['required']) if 'required' in node else list(node['properties'])
         return result

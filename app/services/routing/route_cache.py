@@ -171,7 +171,7 @@ def is_store_eligible(
         validate_evidence(
             decision,
             getattr(request, 'text', '') or '',
-            {**context, 'last_read': None},
+            {**context, 'last_read': None, '_route_cache_check': True},
         )
     except ValueError:
         return False

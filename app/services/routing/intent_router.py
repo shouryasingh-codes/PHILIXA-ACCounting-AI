@@ -3,12 +3,141 @@ import calendar
 import difflib
 import re
 from datetime import date, datetime, timedelta
+from decimal import Decimal
 from typing import Literal
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from app.services.purchase.purchase_message import Mention, MessageFields, grounded
 
-VERSION = 'intent-router-v3.13'
+VERSION = 'intent-router-v4.0'
+
+FilterOp = Literal['eq', 'ne', 'gt', 'gte', 'lt', 'lte', 'is_null', 'is_not_null', 'in']
+HavingOp = Literal['eq', 'ne', 'gt', 'gte', 'lt', 'lte']
+
+MetricName = Literal[
+    'total_spend',
+    'total_sales',
+    'total_amount',
+    'total_qty',
+    'avg_rate',
+    'total_discount',
+    'voucher_count',
+    'net_tax_amount',
+    'closing_balance',
+    'closing_qty',
+    'closing_value',
+    'overdue_amount',
+]
+
+DimensionName = Literal[
+    'item_name',
+    'party_name',
+    'voucher_type',
+    'voucher_date',
+    'month',
+    'gst_rate',
+    'ledger_group',
+    'parent_group',
+    'hsn_code',
+    'bill_ref',
+    'unit',
+    'gstin',
+    'state',
+    'gst_registration_type',
+    'is_gst_on',
+    'books_from',
+    'reference_no',
+    'voucher_number',
+    'overdue_days',
+]
+
+# Exact 20-field allowlist (closing_value excluded to preserve Groq <2900 token budget).
+FilterFieldName = Literal[
+    'party_name',
+    'item_name',
+    'voucher_type',
+    'gst_rate',
+    'ledger_group',
+    'parent_group',
+    'hsn_code',
+    'is_supplier',
+    'is_customer',
+    'unit',
+    'bill_type',
+    'gstin',
+    'state',
+    'gst_registration_type',
+    'reference_no',
+    'voucher_number',
+    'overdue_days',
+    'closing_qty',
+    'closing_balance',
+    'total_amount',
+]
+
+NUMERIC_FILTER_FIELDS: frozenset[str] = frozenset(
+    {'gst_rate', 'closing_qty', 'closing_balance', 'total_amount', 'overdue_days'}
+)
+BOOL_FILTER_FIELDS: frozenset[str] = frozenset({'is_supplier', 'is_customer'})
+
+
+class SemanticFilter(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    field: FilterFieldName
+    op: FilterOp
+    value: str | None = Field(default=None, max_length=250)
+    values: list[str] | None = Field(default=None, max_length=20)
+
+    @model_validator(mode='after')
+    def _validate_operands(self):
+        if self.op in ('is_null', 'is_not_null'):
+            if self.value is not None or self.values is not None:
+                raise ValueError(f"Filter op '{self.op}' requires value=None and values=None")
+            return self
+        if self.op == 'in':
+            if not self.values or self.value is not None:
+                raise ValueError("Filter op 'in' requires non-empty 'values' and value=None")
+            if any(not isinstance(v, str) or not v.strip() for v in self.values):
+                raise ValueError("Filter 'values' must be non-empty strings")
+        else:
+            if not self.value or not self.value.strip() or self.values is not None:
+                raise ValueError("Scalar filter op requires non-empty 'value' and values=None")
+        if self.op in ('gt', 'gte', 'lt', 'lte') and self.field not in NUMERIC_FILTER_FIELDS:
+            raise ValueError(f"Relational op '{self.op}' is only allowed on numeric fields")
+        if self.field in NUMERIC_FILTER_FIELDS:
+            items = self.values if self.op == 'in' else [self.value]
+            for raw in items or []:
+                s = raw.strip()
+                dec = Decimal(s)
+                if not dec.is_finite():
+                    raise ValueError('Numeric filter value must be finite')
+                if self.field == 'overdue_days' and dec != dec.to_integral_value():
+                    raise ValueError('overdue_days filter value must be an integer')
+        elif self.field in BOOL_FILTER_FIELDS:
+            if self.op not in ('eq', 'ne'):
+                raise ValueError("Boolean filter only supports 'eq' or 'ne'")
+            if (self.value or '').strip().casefold() not in ('true', 'false', '1', '0', 'yes', 'no'):
+                raise ValueError('Invalid boolean filter value')
+        return self
+
+
+class HavingFilter(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+
+    field: MetricName
+    op: HavingOp
+    value: str = Field(min_length=1, max_length=64)
+
+    @model_validator(mode='after')
+    def _validate_value(self):
+        s = self.value.strip()
+        dec = Decimal(s)
+        if not dec.is_finite():
+            raise ValueError('Having value must be finite')
+        if self.field == 'voucher_count' and dec != dec.to_integral_value():
+            raise ValueError('voucher_count having value must be an integer')
+        return self
 
 
 class TimePeriod(BaseModel):
@@ -38,8 +167,11 @@ class AnalyticsSpec(BaseModel):
     model_config = ConfigDict(extra='forbid')
     op: Literal['query', 'patch'] = 'query'
     dataset: Literal['purchase_items', 'sales_items', 'vouchers', 'ledger_balances', 'stock_balances', 'bills_outstanding', 'company_profile'] | None = None
-    metrics: list[Literal['total_spend', 'total_sales', 'total_amount', 'total_qty', 'avg_rate', 'total_discount', 'voucher_count', 'net_tax_amount', 'closing_balance', 'closing_qty', 'closing_value', 'overdue_amount']] = Field(default_factory=list, max_length=6)
-    dimensions: list[Literal['item_name', 'party_name', 'voucher_type', 'voucher_date', 'month', 'gst_rate', 'ledger_group', 'parent_group', 'hsn_code', 'bill_ref', 'unit', 'gstin', 'state', 'gst_registration_type', 'is_gst_on', 'books_from']] = Field(default_factory=list, max_length=4)
+    metrics: list[MetricName] = Field(default_factory=list, max_length=6)
+    dimensions: list[DimensionName] = Field(default_factory=list, max_length=4)
+    filters: list[SemanticFilter] = Field(default_factory=list, max_length=8)
+    having: list[HavingFilter] = Field(default_factory=list, max_length=4)
+    # Legacy optional fields kept strictly for Python replay/tests; stripped on LLM wire schema.
     parties: list[str] = Field(default_factory=list, max_length=10)
     items: list[str] = Field(default_factory=list, max_length=10)
     ledger_group: str | None = Field(default=None, max_length=120)
@@ -50,7 +182,7 @@ class AnalyticsSpec(BaseModel):
     clear_filters: bool = False
     clear_period: bool = False
 
-    @field_validator('metrics', 'dimensions', 'parties', 'items', mode='before')
+    @field_validator('metrics', 'dimensions', 'filters', 'having', 'parties', 'items', mode='before')
     @classmethod
     def _coerce_none_lists(cls, v):
         return [] if v is None else v
@@ -141,8 +273,12 @@ class RouteDecision(BaseModel):
         return self
 
 
+def _norm_ws(raw: str) -> str:
+    return ' '.join((raw or '').split()).casefold()
+
+
 def _extract_explicit_dates(quote: str) -> set[date]:
-    """Parse explicit calendar dates from a verbatim user quote without relative-phrase tables."""
+    """Parse explicit calendar dates, month-year pairs, and Indian FY spans from a verbatim quote."""
     from app.services.ocr.invoice_extraction import parse_date
 
     found: set[date] = set()
@@ -157,14 +293,33 @@ def _extract_explicit_dates(quote: str) -> set[date]:
     whole = parse_date(quote.strip('.,?! '))
     if whole is not None:
         found.add(whole)
+
+    # Month-year pairs using stdlib calendar names (e.g. "April 2025", "Mar 2026").
+    month_lookup = {calendar.month_name[m].casefold(): m for m in range(1, 13)}
+    month_lookup.update({calendar.month_abbr[m].casefold(): m for m in range(1, 13)})
+    month_lookup['sept'] = 9
+    for m_tok, y_tok in re.findall(r'\b([A-Za-z]{3,9})\s*[-/,]?\s*(20\d{2})\b', quote):
+        m_num = month_lookup.get(m_tok.casefold())
+        if m_num is not None:
+            y_num = int(y_tok)
+            found.add(date(y_num, m_num, 1))
+            found.add(date(y_num, m_num, calendar.monthrange(y_num, m_num)[1]))
+
+    # Indian Financial Year patterns (e.g. "FY 2025-26", "FY2025-2026", "2025-26").
+    for y1_tok, y2_tok in re.findall(r'(?:\bfy\s*)?(20\d{2})\s*[-/]\s*(\d{2,4})\b', quote, flags=re.I):
+        y1 = int(y1_tok)
+        y2 = int(y2_tok) if len(y2_tok) == 4 else (y1 // 100) * 100 + int(y2_tok)
+        if y2 == y1 + 1:
+            found.add(date(y1, 4, 1))
+            found.add(date(y2, 3, 31))
     return found
 
 
 def resolve_time_period(tp: TimePeriod, *, today=None, message: str = '') -> list[ReportDate]:
     """Resolve a semantic TimePeriod token into deterministic Asia/Kolkata ReportDate bounds."""
     quote = (tp.quote or '').strip()
-    if not quote or (message and quote.casefold() not in message.casefold()):
-        raise ValueError('Message evidence missing.')
+    if not quote or (message and _norm_ws(quote) not in _norm_ws(message)):
+        raise ValueError('Time period evidence missing.')
     ref_today = today if isinstance(today, date) else (
         date.fromisoformat(today) if isinstance(today, str) and today else datetime.now(ZoneInfo('Asia/Kolkata')).date()
     )
@@ -243,10 +398,11 @@ def resolve_time_period(tp: TimePeriod, *, today=None, message: str = '') -> lis
 def validate_report_dates(message, report_dates, *, today=None):
     """Structural & quote-presence verification for server-resolved report_dates."""
     dates = {}
+    msg_norm = _norm_ws(message)
     for item in report_dates:
         quote = (item.quote or '').strip()
-        if not quote or quote.casefold() not in message.casefold():
-            raise ValueError('Message evidence missing.')
+        if not quote or _norm_ws(quote) not in msg_norm:
+            raise ValueError('Report date evidence missing.')
         try:
             date.fromisoformat(item.value)
         except ValueError:
@@ -338,18 +494,45 @@ def validate_evidence(decision, message, context):
                 prior_terms.add(str(pf['value']).casefold())
             for pv in pf.get('values') or []:
                 prior_terms.add(str(pv).casefold())
+        known_groups_raw = context.get('known_ledger_groups')
+        known_groups = {str(g).strip().casefold() for g in known_groups_raw if str(g).strip()} if known_groups_raw is not None else None
+        is_route_cache = bool(context.get('_route_cache_check'))
+
+        def _check_group(lg: str):
+            lg_cf = lg.strip().casefold()
+            if not lg_cf:
+                return
+            if is_route_cache:
+                if not _group_in_message(lg, message):
+                    raise ValueError('Analytics group lacks message evidence')
+                return
+            if known_groups is not None:
+                if not (lg_cf in known_groups or _group_in_message(lg, message) or lg_cf in prior_terms):
+                    raise ValueError('Analytics group lacks message evidence')
+            # Otherwise defer taxonomy resolution to RLS _resolve_ledger_group().
+
         for term in (*decision.analytics.parties, *decision.analytics.items):
             if term and not (_term_in_message(term, message) or term.casefold() in prior_terms):
                 raise ValueError('Analytics entity lacks message evidence')
         if decision.analytics.ledger_group:
-            lg = decision.analytics.ledger_group
-            if not (_group_in_message(lg, message) or lg.casefold() in prior_terms):
-                raise ValueError('Analytics group lacks message evidence')
+            _check_group(decision.analytics.ledger_group)
+        for flt in decision.analytics.filters:
+            if flt.op not in ('eq', 'ne', 'in'):
+                continue
+            vals = flt.values if flt.op == 'in' else ([flt.value] if flt.value else [])
+            if flt.field in ('party_name', 'item_name'):
+                for v in vals:
+                    if v and not (_term_in_message(v, message) or v.casefold() in prior_terms):
+                        raise ValueError('Analytics entity lacks message evidence')
+            elif flt.field in ('ledger_group', 'parent_group'):
+                for v in vals:
+                    if v:
+                        _check_group(v)
     if decision.explicit_fields:
         grounded(message,MessageFields(updates=decision.explicit_fields,unsupported_reason=None))
     dates = validate_report_dates(message, decision.report_dates, today=context.get('today_date'))
     if decision.intent in ('report_read','purchase_history_read') and decision.handler=='domain_read':
-        temporal=re.search(r'\b(?:today|yesterday|month|year|week|between|since|quarter|aaj|kal|mahine|mahina|hafte|hafta|saal|pichhle|pichle|pichhla|pichla|iss?\s+(?:mahin[ae]|haft[ae]|saal|fy)|(?:this|last|current|previous)\s+(?:month|week|year|fy|quarter)|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b|\b(?:last|past|pichhle|pichle)\s+\d{1,3}\s*(?:days?|din)\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|आज|कल|महीन|माह|सप्ताह|हफ्त|साल|दिन|पिछल',message,re.I)
+        temporal=re.search(r'\b(?:today|yesterday|month|year|week|between|since|quarter|fy|financial\s+year|aaj|kal|mahine|mahina|hafte|hafta|saal|pichhle|pichle|pichhla|pichla|iss?\s+(?:mahin[ae]|haft[ae]|saal|fy)|(?:this|last|current|previous)\s+(?:month|week|year|fy|quarter)|january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b|\b(?:last|past|pichhle|pichle)\s+\d{1,3}\s*(?:days?|din)\b|\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4}|20\d{2}\s*[-/]\s*\d{2,4}|आज|कल|महीन|माह|सप्ताह|हफ्त|साल|दिन|पिछल',message,re.I)
         if temporal and not dates:raise ValueError('Requested report period unresolved')
     return decision
 

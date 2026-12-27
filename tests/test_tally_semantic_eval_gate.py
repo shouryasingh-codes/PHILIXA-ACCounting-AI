@@ -314,9 +314,9 @@ EVAL_CASES = [
             analytics=AnalyticsSpec(
                 op='query',
                 dataset='vouchers',
-                metrics=['net_tax_amount', 'voucher_count'],
+                metrics=['total_amount', 'voucher_count'],
                 dimensions=['voucher_type'],
-                order_by='net_tax_amount',
+                order_by='total_amount',
                 order_dir='desc',
             ),
         ),
@@ -367,7 +367,7 @@ EVAL_CASES = [
             analytics=AnalyticsSpec(
                 op='query',
                 dataset='bills_outstanding',
-                metrics=['overdue_amount', 'closing_balance'],
+                metrics=['overdue_amount', 'total_amount'],
                 dimensions=['party_name', 'bill_ref'],
                 order_by='overdue_amount',
                 order_dir='desc',

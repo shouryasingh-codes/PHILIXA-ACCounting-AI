@@ -10,7 +10,6 @@ from app.services.routing.intent_router import AnalyticsSpec, TimePeriod
 from app.services.routing.query_orchestrator import (
     _fallback_purchase_ranking,
     _sanitize_filter_grounding,
-    analytics_schema,
     compile_analytics_spec,
     run_analytics_query,
 )
@@ -141,9 +140,14 @@ def test_filter_grounding_blocks_unmentioned_entity():
 
 
 def test_analytics_schema_strict_shape():
-    schema = analytics_schema()
+    schema = intent_router_model.routing_schema()
     assert schema["type"] == "object"
-    assert set(schema["required"]) == {"action", "query", "patch", "clarification"}
+    analytics_def = schema["$defs"]["AnalyticsSpec"]
+    assert "filters" in analytics_def["properties"]
+    assert "having" in analytics_def["properties"]
+    assert set(analytics_def["required"]) == set(analytics_def["properties"])
+    for legacy_field in ("parties", "items", "ledger_group", "party_role"):
+        assert legacy_field not in analytics_def["properties"]
 
 
 def test_compile_analytics_spec_and_multi_turn_patch():
@@ -497,7 +501,7 @@ def test_format_analytics_response_single_item_avg_rate_headline():
 
 
 def test_purchase_history_analytics_spec_all_modes():
-    from app.services.routing.business_router import _purchase_history_analytics_spec
+    from app.services.routing.query_orchestrator import _purchase_history_analytics_spec
     from app.services.routing.intent_router import RouteDecision
 
     def _dec(ranking=None, party=None, item=None):
@@ -520,7 +524,7 @@ def test_purchase_history_analytics_spec_all_modes():
     assert latest.limit == 5
 
     latest_filtered = _purchase_history_analytics_spec(_dec("latest", party="TimeNet"))
-    assert latest_filtered.parties == ["TimeNet"]
+    assert any(f.field == "party_name" and f.op == "eq" and f.value == "TimeNet" for f in latest_filtered.filters)
     assert latest_filtered.limit == 25
 
     top_sup = _purchase_history_analytics_spec(_dec("top_supplier"))
@@ -532,7 +536,7 @@ def test_purchase_history_analytics_spec_all_modes():
     top_sup_item = _purchase_history_analytics_spec(_dec("top_supplier", item="Cement"))
     assert top_sup_item.metrics == ["total_spend", "total_qty", "voucher_count"]
     assert top_sup_item.dimensions == ["party_name"]
-    assert top_sup_item.items == ["Cement"]
+    assert any(f.field == "item_name" and f.op == "eq" and f.value == "Cement" for f in top_sup_item.filters)
 
     top_spend = _purchase_history_analytics_spec(_dec("top_spend"))
     assert top_spend.metrics == ["total_spend", "total_qty"]
@@ -547,7 +551,7 @@ def test_purchase_history_analytics_spec_all_modes():
     unranked = _purchase_history_analytics_spec(_dec(None, party="Sharma Traders"))
     assert unranked.metrics == ["total_qty", "total_spend"]
     assert unranked.dimensions == ["party_name", "item_name"]
-    assert unranked.parties == ["Sharma Traders"]
+    assert any(f.field == "party_name" and f.op == "eq" and f.value == "Sharma Traders" for f in unranked.filters)
     assert unranked.order_by == "total_spend"
 
 
@@ -670,16 +674,14 @@ async def test_dispatch_purchase_history_top_supplier_uses_warehouse_first(monke
 
 
 @pytest.mark.asyncio
-async def test_dispatch_report_read_item_wise_sales_uses_warehouse_first(monkeypatch):
+async def test_dispatch_report_read_item_wise_sales_uses_honest_mcp_disclosure(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import AsyncMock
 
-    from app.services.purchase import purchase_draft_service as drafts
     from app.services.routing import business_router
     from app.services.routing.intent_router import RouteDecision
-    from app.services.tally import semantic_query, tally_mcp_service
+    from app.services.tally import tally_mcp_service
 
-    company = SimpleNamespace(id="c1", name="Philixa Test")
     principal = SimpleNamespace(organization_id="org-1", user_id="u1")
     decision = RouteDecision(
         intent="report_read",
@@ -689,47 +691,25 @@ async def test_dispatch_report_read_item_wise_sales_uses_warehouse_first(monkeyp
         detail_level="item_wise",
         reason="test",
     )
-
-    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=company))
-    monkeypatch.setattr(
-        tally_mcp_service,
-        "read_report",
-        AsyncMock(side_effect=AssertionError("MCP must not be called when warehouse is ready")),
-    )
-    exec_mock = AsyncMock(
+    mcp_mock = AsyncMock(
         return_value={
-            "warehouse_ready": True,
-            "needs_clarification": False,
-            "entity_resolutions": [],
-            "query": {
-                "dataset": "sales_items",
-                "metrics": ["total_qty", "total_sales"],
-                "dimensions": ["item_name", "unit"],
-                "filters": [],
-                "order_by": "total_sales",
-                "order_dir": "desc",
-                "limit": 25,
-            },
-            "dimensions": ["item_name", "unit"],
-            "metrics": ["total_qty", "total_sales"],
-            "rows": [{"item_name": "Cement", "unit": "bags", "total_qty": "10.0000", "total_sales": "4500.00"}],
-            "totals": {"total_qty": "10.0000", "total_sales": "4500.00"},
-            "watermark": {"last_synced_at": "2026-12-22T18:00:00+05:30", "last_voucher_alter_id": 38},
+            "capability": "read_result",
+            "response": "Sales register — monthly summary",
+            "mcp_report": {"title": "Sales register", "columns": ["Month"], "rows": []},
         }
     )
-    monkeypatch.setattr(semantic_query, "execute_semantic_query", exec_mock)
+    monkeypatch.setattr(tally_mcp_service, "read_report", mcp_mock)
 
     res = await business_router._dispatch_report_read(
         object(),
         principal,
         decision,
-        {"company_id": "c1", "company_name": "Philixa Test", "today_date": "2026-12-22"},
+        {"company_id": "1" * 32, "company_name": "Philixa Test", "today_date": "2026-12-22"},
     )
-    assert res["data_source"] == "warehouse_rls"
-    assert res["status"] == "completed"
-    assert "Cement" in res["response"]
-    assert "₹4,500" in res["response"]
-    assert "available nahi hai" not in res["response"]
+    assert res["detail_limitation"] == "item_wise_sales_unavailable"
+    assert res["period"]["from_date"] == "2026-04-01"
+    assert res["period"]["to_date"] == "2026-12-22"
+    mcp_mock.assert_awaited_once()
 
 
 @pytest.mark.asyncio
@@ -786,9 +766,9 @@ async def test_dispatch_supplier_read_uses_warehouse_first_and_falls_back(monkey
     from unittest.mock import AsyncMock
 
     from app.services.purchase import purchase_draft_service as drafts
-    from app.services.routing import business_router
+    from app.services.routing import business_router, query_orchestrator
     from app.services.routing.intent_router import RouteDecision
-    from app.services.tally import semantic_query, tally_suppliers
+    from app.services.tally import tally_suppliers
 
     company = SimpleNamespace(id="1" * 32, name="Philixa Test")
     principal = SimpleNamespace(organization_id="org-1", user_id="u1")
@@ -807,7 +787,7 @@ async def test_dispatch_supplier_read_uses_warehouse_first_and_falls_back(monkey
         AsyncMock(side_effect=AssertionError("Live supplier read must not run when warehouse is ready")),
     )
     monkeypatch.setattr(
-        semantic_query,
+        query_orchestrator,
         "execute_semantic_query",
         AsyncMock(
             return_value={
@@ -853,10 +833,10 @@ async def test_dispatch_supplier_read_uses_warehouse_first_and_falls_back(monkey
     monkeypatch.setattr(tally_suppliers, "read_suppliers", fallback_mock)
     for err in (OSError("db down"), None):
         if err is not None:
-            monkeypatch.setattr(semantic_query, "execute_semantic_query", AsyncMock(side_effect=err))
+            monkeypatch.setattr(query_orchestrator, "execute_semantic_query", AsyncMock(side_effect=err))
         else:
             monkeypatch.setattr(
-                semantic_query,
+                query_orchestrator,
                 "execute_semantic_query",
                 AsyncMock(return_value={"warehouse_ready": False, "reason": "not_synced"}),
             )
@@ -1213,3 +1193,172 @@ async def test_pr1_capture_snapshot_page_retry_and_stock_fastpath(monkeypatch):
     assert res["data_source"] == "warehouse_rls"
     assert res["coverage"]["warehouse_checked"] == 1
     assert "Last synced warehouse stock" in res["response"]
+
+
+def test_pr4_universal_filters_having_strict_compile_and_dates():
+    from datetime import date
+    from app.services.routing.intent_router import (
+        AnalyticsSpec,
+        HavingFilter,
+        RouteDecision,
+        SemanticFilter,
+        TimePeriod,
+        _extract_explicit_dates,
+        resolve_time_period,
+        validate_evidence,
+    )
+    from app.services.routing.query_orchestrator import _format_analytics_response, compile_analytics_spec
+    from app.services.tally.semantic_query import SemanticQuery, compile_semantic_query
+    from app.ai.engine_manager import gemini_wire_schema
+    from app.services.routing.intent_router_model import routing_schema
+
+    # 9 ops + IS NULL unwrapped + IS DISTINCT FROM + HAVING raw expr
+    q_dup = compile_analytics_spec(
+        AnalyticsSpec(
+            op="query",
+            dataset="vouchers",
+            metrics=["voucher_count", "total_amount"],
+            dimensions=["reference_no", "party_name"],
+            filters=[
+                SemanticFilter(field="voucher_type", op="eq", value="Purchase"),
+                SemanticFilter(field="reference_no", op="is_not_null"),
+            ],
+            having=[HavingFilter(field="voucher_count", op="gt", value="1")],
+        )
+    )
+    sql_dup, params_dup, _, _ = compile_semantic_query(q_dup)
+    assert "(v.reference_no IS NOT NULL)" in sql_dup
+    assert "HAVING COUNT(*) > :h_0" in sql_dup
+    assert params_dup["h_0"] == 1
+
+    # Empty duplicate check & negative stock headlines
+    h_dup, _ = _format_analytics_response(
+        "Philixa Test",
+        q_dup,
+        {"rows": [], "dimensions": ["reference_no", "party_name"], "metrics": ["voucher_count", "total_amount"], "totals": {}, "watermark": {}},
+    )
+    assert "koi duplicate invoice/reference number nahi mila" in h_dup
+
+    q_neg = compile_analytics_spec(
+        AnalyticsSpec(
+            op="query",
+            dataset="stock_balances",
+            metrics=["closing_qty"],
+            dimensions=["item_name"],
+            filters=[SemanticFilter(field="closing_qty", op="lt", value="0")],
+        )
+    )
+    h_neg, _ = _format_analytics_response(
+        "Philixa Test",
+        q_neg,
+        {"rows": [], "dimensions": ["item_name", "unit"], "metrics": ["closing_qty"], "totals": {}, "watermark": {}},
+    )
+    assert "koi negative stock item nahi hai" in h_neg
+
+    # NE uses IS DISTINCT FROM
+    q_unreg = SemanticQuery(
+        dataset="ledger_balances",
+        metrics=["closing_balance"],
+        dimensions=["party_name", "gst_registration_type"],
+        filters=[SemanticFilter(field="gst_registration_type", op="ne", value="Regular")],
+    )
+    sql_unreg, _, _, _ = compile_semantic_query(q_unreg)
+    assert "IS DISTINCT FROM :p_0" in sql_unreg
+
+    # Strict compile_analytics_spec raises ValueError instead of silent stripping
+    with pytest.raises(ValueError):
+        compile_analytics_spec(
+            AnalyticsSpec(
+                op="query",
+                dataset="ledger_balances",
+                metrics=["closing_balance"],
+                dimensions=["hsn_code"],
+            )
+        )
+
+    # Month-year + FY parsing without _MONTH_MAP
+    d_range = _extract_explicit_dates("April 2025 se March 2026")
+    assert date(2025, 4, 1) in d_range and date(2026, 3, 31) in d_range
+    d_fy = _extract_explicit_dates("FY 2025-26")
+    assert date(2025, 4, 1) in d_fy and date(2026, 3, 31) in d_fy
+    resolved_tp = resolve_time_period(
+        TimePeriod(kind="explicit_range", from_date="2025-04-01", to_date="2026-03-31", quote="April 2025 se March 2026"),
+        today="2026-12-27",
+        message="April 2025 se  March 2026 ka purchase summary",
+    )
+    assert [(d.field, d.value) for d in resolved_tp] == [("from_date", "2025-04-01"), ("to_date", "2026-03-31")]
+
+    # Deferred group check allows "unregistered suppliers" -> Sundry Creditors, while route_cache blocks ungrounded group
+    dec_grp = RouteDecision(
+        intent="analytics_query",
+        relation="standalone",
+        handler="domain_read",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="ledger_balances",
+            metrics=["closing_balance"],
+            dimensions=["party_name"],
+            filters=[SemanticFilter(field="ledger_group", op="eq", value="Sundry Creditors")],
+        ),
+        reason="test",
+    )
+    assert validate_evidence(dec_grp, "unregistered suppliers kaun hain", {}) is dec_grp
+    with pytest.raises(ValueError):
+        validate_evidence(dec_grp, "unregistered suppliers kaun hain", {"_route_cache_check": True})
+
+    # Recursive gemini_wire_schema() restores anyOf and strips None from non-null enum
+    wire = routing_schema()
+    assert "parties" not in wire["$defs"]["AnalyticsSpec"]["properties"]
+    g_schema = gemini_wire_schema(wire)
+    def _assert_no_null_in_nonnull_enum(node):
+        if isinstance(node, list):
+            for x in node: _assert_no_null_in_nonnull_enum(x)
+        elif isinstance(node, dict):
+            if "enum" in node and isinstance(node["enum"], list) and node.get("type") != "null":
+                assert None not in node["enum"]
+            for v in node.values(): _assert_no_null_in_nonnull_enum(v)
+    _assert_no_null_in_nonnull_enum(g_schema)
+
+
+@pytest.mark.asyncio
+async def test_pr4_symmetric_failover_telemetry_and_dynamic_labels(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.ai import engine_manager, groq_gateway
+    from app.services.routing import business_router, intent_router_model as irm
+
+    # Dynamic provider_label & _attach_provider_telemetry
+    tel = {"provider": "gemini", "selected_provider": "groq", "failover_from": "groq", "failover_reason": "timeout"}
+    attached = business_router._attach_provider_telemetry({}, tel)
+    assert attached == {
+        "provider": "gemini",
+        "provider_label": "Gemini",
+        "selected_provider": "groq",
+        "failover_from": "groq",
+        "failover_reason": "timeout",
+    }
+    assert business_router._provider_label(engine_manager.EngineTimeout({}, provider="groq"), {"provider": "gemini"}) == "Groq"
+
+    # groq -> gemini TimeoutError failover
+    monkeypatch.setattr(irm, "ready", lambda: True)
+    monkeypatch.setattr(engine_manager, "get_active_engine", AsyncMock(return_value="groq"))
+    monkeypatch.setattr(irm, "get_settings", lambda: SimpleNamespace(gemini_api_key="gk", ai_api_key="k", groq_api_key="k", ai_economy_model="openai/gpt-oss-20b"))
+    monkeypatch.setattr(irm, "_classify_groq", AsyncMock(side_effect=TimeoutError("slow")))
+    monkeypatch.setattr(irm, "_classify_gemini", AsyncMock(return_value=(
+        '{"intent":"help","context_relation":"standalone","conversational_reply":"OK"}',
+        {"usage": {"input_tokens": 10}},
+    )))
+    monkeypatch.setenv("PHILIXA_CROSS_PROVIDER_FAILOVER", "1")
+    decision, usage = await irm.classify("help me", {}, "r" * 32)
+    assert decision.intent == "help"
+    assert usage["provider"] == "gemini"
+    assert usage["selected_provider"] == "groq"
+    assert usage["failover_from"] == "groq"
+    assert usage["failover_reason"] == "timeout"
+
+    # json_validate_failed stays RoutingOutputError (never silently masked by Gemini)
+    monkeypatch.setattr(irm, "_classify_groq", AsyncMock(side_effect=irm.RoutingOutputError([{"field": "provider_output", "type": "json_validate_failed"}])))
+    gemini_mock = AsyncMock(side_effect=AssertionError("must not mask json_validate_failed"))
+    monkeypatch.setattr(irm, "_classify_gemini", gemini_mock)
+    with pytest.raises(irm.RoutingOutputError):
+        await irm.classify("help me", {}, "r" * 32)

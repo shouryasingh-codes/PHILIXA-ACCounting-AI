@@ -14,16 +14,6 @@ SUPPORTED_TOOL_NAMES = (
 
 def conversation_capabilities():
     return {
-        'assistant_name': 'Philixa',
-        'available_tool_types': list(SUPPORTED_TOOL_NAMES),
-        'can_explain_and_chat': True,
-        'agent_scope': 'Accounting agent; writes need approval.',
-        'limitations': [
-            'No internet search.',
-            'No bank/tax/travel/sales-write tools.',
-            'get_sales_register=monthly totals only.',
-            'Reads need company access & live connector.',
-            'Drafts!=posted; writes need approval; OCR needs review.',
-        ],
-        'not_authority': 'Tool list only.',
+        'tools': list(SUPPORTED_TOOL_NAMES),
+        'limitations': ['No internet search; no bank/tax/travel/sales-write; drafts!=posted; approval required.'],
     }

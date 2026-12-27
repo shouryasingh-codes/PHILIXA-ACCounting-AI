@@ -50,13 +50,19 @@ async def context_for(db,principal,request):
             BusinessRoute.user_id==principal.user_id,BusinessRoute.conversation_id==conversation.id,
             BusinessRoute.status=='completed').order_by(BusinessRoute.created_at.desc()).limit(5))).all()
         latest=completed_routes[0] if completed_routes else None
-        for r in completed_routes:
-            lr=(r.context_data or {}).get('last_read')
+        if latest is not None:
+            lr=(latest.context_data or {}).get('last_read')
             if lr:
-                last_read=lr
-                break
-            if (r.decision or {}).get('handler') in ('agent','domain_continuation','domain_document'):
-                break
+                lr_fresh=True
+                updated_ts=getattr(latest,'updated_at',None)
+                if updated_ts is not None:
+                    now_ts=tasks.now()
+                    if updated_ts.tzinfo is None:
+                        updated_ts=updated_ts.replace(tzinfo=now_ts.tzinfo)
+                    if now_ts-updated_ts>timedelta(minutes=30):
+                        lr_fresh=False
+                if lr_fresh:
+                    last_read=lr
     prior=(latest.context_data if latest else {})
     # Authoritative attachment links, never transcript JSON task references.
     from app.models.chat_attachment import ChatBillMessage
@@ -218,52 +224,6 @@ async def assert_fresh(db,principal,request,context,check_task=True,*,lock_conve
 
 
 async def _dispatch_report_read(db, principal, decision, context):
-    if decision.report == 'get_sales_register' and decision.detail_level == 'item_wise':
-        from sqlalchemy.exc import SQLAlchemyError
-        from app.services.routing.intent_router import AnalyticsSpec
-        from app.services.routing.query_orchestrator import _format_analytics_response, compile_analytics_spec
-        from app.services.tally.semantic_query import SemanticQuery, execute_semantic_query
-
-        sales_spec = AnalyticsSpec(
-            op='query',
-            dataset='sales_items',
-            metrics=['total_qty', 'total_sales'],
-            dimensions=['item_name'],
-            parties=[decision.party_name] if decision.party_name else [],
-            order_by='total_sales',
-            order_dir='desc',
-            limit=25,
-        )
-        planned = compile_analytics_spec(
-            sales_spec,
-            report_dates=[d.model_dump() for d in decision.report_dates],
-        )
-        try:
-            exec_res = await execute_semantic_query(
-                principal.organization_id,
-                context['company_id'],
-                planned,
-                today_date=context.get('today_date'),
-            )
-        except (OSError, SQLAlchemyError):
-            exec_res = {'warehouse_ready': False}
-        if exec_res.get('warehouse_ready') and not exec_res.get('needs_clarification'):
-            company = await drafts.company_for(db, principal, context['company_id'])
-            resolved_query = SemanticQuery.model_validate(exec_res['query'])
-            headline, report_payload = _format_analytics_response(company.name, resolved_query, exec_res)
-            return {
-                'response': headline,
-                'analytics_report': report_payload,
-                'semantic_query': exec_res['query'],
-                'period': {
-                    'from_date': resolved_query.from_date,
-                    'to_date': resolved_query.to_date,
-                },
-                'data_source': 'warehouse_rls',
-                'status': 'completed',
-                'response_kind': 'domain_read',
-                'can_resume': False,
-            }
     from datetime import date as _date
     from app.services.tally.tally_mcp import CONTRACTS
     from app.services.tally.tally_mcp_service import read_report
@@ -273,10 +233,17 @@ async def _dispatch_report_read(db, principal, decision, context):
     props = schema.get('properties', {})
     dates = {d.field: d.value for d in decision.report_dates}
     default_period = False
+    default_period_label = ''
     today = _date.fromisoformat(context['today_date']) if context.get('today_date') else tasks.now().astimezone(ZoneInfo('Asia/Kolkata')).date()
     if not dates:
         if 'from' in required and 'to' in required:
-            dates = {'from_date': today.replace(day=1).isoformat(), 'to_date': today.isoformat()}
+            if decision.report == 'get_vouchers':
+                dates = {'from_date': today.isoformat(), 'to_date': today.isoformat()}
+                default_period_label = ' (default today)'
+            else:
+                fy_start = today.year if today.month >= 4 else today.year - 1
+                dates = {'from_date': _date(fy_start, 4, 1).isoformat(), 'to_date': today.isoformat()}
+                default_period_label = f' (default FY {fy_start}-{str(fy_start + 1)[-2:]} to date)'
             default_period = True
         elif 'asOf' in required:
             dates = {'as_of': today.isoformat()}
@@ -306,7 +273,7 @@ async def _dispatch_report_read(db, principal, decision, context):
     capability = result.get('capability')
     period_info = {**dates, 'default': default_period}
     if 'from' in mcp_arguments and 'to' in mcp_arguments:
-        period_str = f"{mcp_arguments['from']} to {mcp_arguments['to']}" + (' (default current month-to-date)' if default_period else '')
+        period_str = f"{mcp_arguments['from']} to {mcp_arguments['to']}" + (default_period_label if default_period else '')
     elif 'asOf' in mcp_arguments:
         period_str = mcp_arguments['asOf'] + (' (default today)' if default_period else '')
     else:
@@ -467,146 +434,27 @@ async def _dispatch_report_read(db, principal, decision, context):
     return payload
 
 
-def _purchase_history_analytics_spec(decision):
-    from app.services.routing.intent_router import AnalyticsSpec
-
-    parties = [decision.party_name] if decision.party_name else []
-    items = [decision.item_name] if decision.item_name else []
-    if decision.ranking == 'latest':
-        return AnalyticsSpec(
-            op='query',
-            dataset='purchase_items',
-            metrics=['total_amount', 'total_qty'],
-            dimensions=['voucher_date', 'party_name', 'item_name'],
-            parties=parties,
-            items=items,
-            order_by='voucher_date',
-            order_dir='desc',
-            limit=25 if (parties or items) else 5,
-        )
-    if decision.ranking == 'top_supplier':
-        return AnalyticsSpec(
-            op='query',
-            dataset='purchase_items',
-            metrics=['total_spend', 'total_qty', 'voucher_count'] if items else ['total_spend', 'voucher_count'],
-            dimensions=['party_name'],
-            parties=parties,
-            items=items,
-            order_by='total_spend',
-            order_dir='desc',
-            limit=25,
-        )
-    if decision.ranking == 'top_spend':
-        return AnalyticsSpec(
-            op='query',
-            dataset='purchase_items',
-            metrics=['total_spend', 'total_qty'],
-            dimensions=['item_name', 'party_name'],
-            parties=parties,
-            items=items,
-            order_by='total_spend',
-            order_dir='desc',
-            limit=25,
-        )
-    if decision.ranking == 'top_qty':
-        return AnalyticsSpec(
-            op='query',
-            dataset='purchase_items',
-            metrics=['total_qty', 'total_spend'],
-            dimensions=['item_name', 'party_name'],
-            parties=parties,
-            items=items,
-            order_by='total_qty',
-            order_dir='desc',
-            limit=25,
-        )
-    return AnalyticsSpec(
-        op='query',
-        dataset='purchase_items',
-        metrics=['total_qty', 'total_spend'],
-        dimensions=['party_name', 'item_name'],
-        parties=parties,
-        items=items,
-        order_by='total_spend',
-        order_dir='desc',
-        limit=25,
-    )
+def _provider_label(exc, telemetry: dict | None) -> str:
+    eff = getattr(exc, 'provider', None) or (telemetry or {}).get('provider')
+    return 'Gemini' if eff == 'gemini' else 'Groq' if eff == 'groq' else 'AI'
 
 
-async def _try_warehouse_supplier_read(db, principal, decision, context):
-    from sqlalchemy.exc import SQLAlchemyError
-    from app.services.routing.intent_router import AnalyticsSpec
-    from app.services.routing.query_orchestrator import _format_analytics_response, compile_analytics_spec
-    from app.services.tally.semantic_query import SemanticQuery, execute_semantic_query
-
-    parties = [decision.party_name] if decision.party_name else []
-    if decision.item_name:
-        spec = AnalyticsSpec(
-            op='query',
-            dataset='purchase_items',
-            metrics=['total_qty', 'total_spend'],
-            dimensions=['party_name', 'item_name'],
-            parties=parties,
-            items=[decision.item_name],
-            order_by='total_spend',
-            order_dir='desc',
-            limit=25,
-        )
-    else:
-        spec = AnalyticsSpec(
-            op='query',
-            dataset='ledger_balances',
-            metrics=['closing_balance'],
-            dimensions=['party_name', 'parent_group', 'gstin', 'state'],
-            parties=parties,
-            party_role='supplier',
-            order_by='party_name',
-            order_dir='asc',
-            limit=100,
-        )
-    planned = compile_analytics_spec(spec)
-    try:
-        exec_res = await execute_semantic_query(
-            principal.organization_id,
-            context['company_id'],
-            planned,
-            today_date=context.get('today_date'),
-        )
-    except (OSError, SQLAlchemyError):
-        return None
-    if not exec_res.get('warehouse_ready'):
-        return None
-    if exec_res.get('needs_clarification'):
-        field_label = 'supplier/party' if exec_res.get('field') == 'party_name' else 'item'
-        candidates = exec_res.get('candidates') or []
-        return {
-            'response': f"**{exec_res.get('query')}** se milte hue ek se zyada {field_label} mile. Kripya sahi option chunein:",
-            'tally_choices': [{'name': c, 'command': {'text': f'{c} supplier details dikhao'}} for c in candidates],
-            'needs_clarification': True,
-            'status': 'needs_input',
-            'response_kind': 'domain_read',
-            'can_resume': False,
-        }
-    company = await drafts.company_for(db, principal, context['company_id'])
-    resolved_query = SemanticQuery.model_validate(exec_res['query'])
-    headline, report_payload = _format_analytics_response(company.name, resolved_query, exec_res)
-    if not decision.party_name and not decision.item_name:
-        count = len(exec_res.get('rows') or [])
-        headline = (
-            f"**{company.name}** — Aapke paas kul **{count} suppliers** (Sundry Creditors) hain."
-            if count
-            else f"**{company.name}** mein koi supplier ledger nahi mila."
-        )
-    return {
-        'response': headline,
-        'analytics_report': report_payload,
-        'semantic_query': exec_res['query'],
-        'tally_choices': [],
-        'data_source': 'warehouse_rls',
-        'status': 'completed',
-        'response_kind': 'domain_read',
-        'can_resume': False,
-    }
+def _attach_provider_telemetry(payload: dict, telemetry: dict | None) -> dict:
+    tel = telemetry or {}
+    provider = tel.get('provider')
+    selected = tel.get('selected_provider')
+    failover_from = tel.get('failover_from')
+    failover_reason = tel.get('failover_reason')
+    if provider:
+        payload['provider'] = provider
+        payload['provider_label'] = 'Gemini' if provider == 'gemini' else 'Groq' if provider == 'groq' else 'AI'
+    if selected:
+        payload['selected_provider'] = selected
+    if failover_from:
+        payload['failover_from'] = failover_from
+        if failover_reason:
+            payload['failover_reason'] = failover_reason
+    return payload
 
 
 async def dispatch(db,principal,request,row,decision,context):
@@ -634,7 +482,7 @@ async def dispatch(db,principal,request,row,decision,context):
                 report_dates=[d.model_dump() for d in decision.report_dates],
             )
         if decision.intent=='purchase_history_read':
-            from app.services.routing.query_orchestrator import run_analytics_query
+            from app.services.routing.query_orchestrator import _purchase_history_analytics_spec, run_analytics_query
             return await run_analytics_query(
                 db, principal, context['company_id'], request.text, context=context,
                 analytics_spec=_purchase_history_analytics_spec(decision),
@@ -642,8 +490,47 @@ async def dispatch(db,principal,request,row,decision,context):
                 fallback_ranking=decision.ranking,
             )
         if decision.intent=='supplier_read':
-            wh_res = await _try_warehouse_supplier_read(db, principal, decision, context)
-            if wh_res is not None:
+            from app.services.routing.intent_router import AnalyticsSpec, SemanticFilter
+            from app.services.routing.query_orchestrator import run_analytics_query
+            sup_filters = [SemanticFilter(field='party_name', op='eq', value=decision.party_name)] if decision.party_name else []
+            if decision.item_name:
+                sup_filters.append(SemanticFilter(field='item_name', op='eq', value=decision.item_name))
+                sup_spec = AnalyticsSpec(
+                    op='query',
+                    dataset='purchase_items',
+                    metrics=['total_qty', 'total_spend'],
+                    dimensions=['party_name', 'item_name'],
+                    filters=sup_filters,
+                    order_by='total_spend',
+                    order_dir='desc',
+                    limit=25,
+                )
+            else:
+                sup_filters.append(SemanticFilter(field='is_supplier', op='eq', value='true'))
+                sup_spec = AnalyticsSpec(
+                    op='query',
+                    dataset='ledger_balances',
+                    metrics=['closing_balance'],
+                    dimensions=['party_name', 'parent_group', 'gstin', 'state'],
+                    filters=sup_filters,
+                    order_by='party_name',
+                    order_dir='asc',
+                    limit=100,
+                )
+            wh_res = await run_analytics_query(
+                db, principal, context['company_id'], request.text, context=context,
+                analytics_spec=sup_spec,
+            )
+            if wh_res.get('data_source') == 'warehouse_rls' or wh_res.get('needs_clarification'):
+                if not decision.party_name and not decision.item_name and wh_res.get('data_source') == 'warehouse_rls':
+                    company = await drafts.company_for(db, principal, context['company_id'])
+                    count = (wh_res.get('analytics_report') or {}).get('total_rows', 0)
+                    wh_res['response'] = (
+                        f"**{company.name}** — Aapke paas kul **{count} suppliers** (Sundry Creditors) hain."
+                        if count
+                        else f"**{company.name}** mein koi supplier ledger nahi mila."
+                    )
+                    wh_res['tally_choices'] = []
                 return wh_res
             from app.services.tally.tally_suppliers import read_suppliers
             from app.services.routing.business_command_service import ParsedCommand
@@ -789,8 +676,20 @@ async def route(db,principal,request):
                     with provider_scope(selected_provider):
                         await reserve_model(db,row)
                         decision,usage=await classify(request.text,context,row.id)
-                actual_provider=(usage or {}).get('provider')
-                row.telemetry={**row.telemetry,'usage':usage,**({'provider':actual_provider} if actual_provider else {})}
+                actual_provider=(usage or {}).get('provider') or selected_provider
+                failover_from=(usage or {}).get('failover_from')
+                failover_reason=(usage or {}).get('failover_reason')
+                tel_update={
+                    'usage':usage,
+                    'selected_provider':(usage or {}).get('selected_provider') or selected_provider,
+                    'provider':actual_provider,
+                }
+                if failover_from:
+                    tel_update['failover_from']=failover_from
+                    if failover_reason:
+                        tel_update['failover_reason']=failover_reason
+                    tel_update['free_call']=(actual_provider=='groq' and bool(row.telemetry.get('free_call')))
+                row.telemetry={**row.telemetry,**tel_update}
         path_label='route_cache' if route_cache_hit else ('model' if row.telemetry.get('model_attempts') else 'deterministic')
         row.telemetry={**row.telemetry,'path':path_label,
                        'classification_ms':round((time.monotonic()-started)*1000)}
@@ -901,7 +800,8 @@ async def route(db,principal,request):
             row.telemetry={**row.telemetry,'routing_diagnostic':exc.diagnostic}
             message='Is message ka jawab reliably taiyar nahi hua. Retry karein; koi accounting action nahi hua.'
         elif isinstance(exc,QuotaDeferred):
-            source='Groq ne request limit ki wajah se roki hai.' if exc.sent else 'Philixa ne available AI quota bachane ke liye request abhi nahi bheji.'
+            p_label=_provider_label(exc,row.telemetry)
+            source=f'{p_label} ne request limit ki wajah se roki hai.' if exc.sent else 'Philixa ne available AI quota bachane ke liye request abhi nahi bheji.'
             detail={'minute_quota':'Minute ki capacity busy hai; thodi der baad Retry karein.',
                 'daily_quota':'Daily capacity khatam hai; provider reset ke baad Retry karein.',
                 'local_cap':'Configured local budget/call cap poora ho gaya hai.',
@@ -912,17 +812,19 @@ async def route(db,principal,request):
                 'retry_at':exc.retry_at.isoformat() if exc.retry_at else None}
         elif getattr(exc.__cause__,'code',None) in (401,403):
             status=exc.__cause__.code
+            p_label=_provider_label(exc,row.telemetry)
             reason='provider_access_denied' if status==403 else 'provider_authentication_failed'
-            message=('Groq access reject hua (403). Network/VPN ya provider access check karein; details badalne ki zaroorat nahi. Koi accounting action nahi hua.' if status==403 else
-                'Groq authentication fail hui (401). Server ki API configuration check karni hogi; koi accounting action nahi hua.')
+            message=(f'{p_label} access reject hua (403). Network/VPN ya provider access check karein; details badalne ki zaroorat nahi. Koi accounting action nahi hua.' if status==403 else
+                f'{p_label} authentication fail hui (401). Server ki API configuration check karni hogi; koi accounting action nahi hua.')
             row.telemetry={**row.telemetry,'provider_http_status':status}
         elif isinstance(exc,TimeoutError):
             from app.ai.engine_manager import EngineTimeout
             reason='routing_timeout'
             message='Message samajhne mein time limit lag gayi. Koi naya kaam start nahi kiya; dobara try kar sakte hain.'
             if isinstance(exc,EngineTimeout):
+                p_label=_provider_label(exc,row.telemetry)
                 reason='provider_response_timeout'
-                message='Gemini se jawab time limit mein nahi aaya. Retry karein; koi accounting action nahi hua.'
+                message=f'{p_label} se jawab time limit mein nahi aaya. Retry karein; koi accounting action nahi hua.'
                 row.telemetry={**row.telemetry,'provider_timing':exc.diagnostic}
         elif isinstance(exc,RoutingNotSent):
             reason='routing_initializing'
@@ -932,7 +834,7 @@ async def route(db,principal,request):
             if isinstance(exc,EngineRequestError):
                 reason=exc.code
                 row.telemetry={**row.telemetry,'provider_http_status':exc.status,'provider_timing':exc.diagnostic}
-                provider_label='Gemini' if row.telemetry.get('provider')=='gemini' else 'Groq' if row.telemetry.get('provider')=='groq' else 'AI'
+                provider_label=_provider_label(exc,row.telemetry)
                 message='Selected AI provider abhi available nahi hai. Koi naya accounting kaam start nahi hua; dobara try karein.'
                 if exc.status in (502,503,504):
                     reason='provider_temporarily_unavailable'
@@ -945,10 +847,8 @@ async def route(db,principal,request):
     row.updated_at=tasks.now()
     row.telemetry={**row.telemetry,'total_ms':round((time.monotonic()-started)*1000)}
     await db.commit()
-    provider=row.telemetry.get('provider')
     payload={**row.result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'}
-    if provider:payload['provider']=provider
-    return payload
+    return _attach_provider_telemetry(payload,row.telemetry)
 
 
 async def replay(db,principal,row):
@@ -962,9 +862,7 @@ async def replay(db,principal,row):
     if row.status in ('completed','failed'):
         if row.result.get('http_status'):raise HTTPException(row.result['http_status'],row.result['detail'])
         payload={**row.result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'}
-        provider=(row.telemetry or {}).get('provider')
-        if provider:payload['provider']=provider
-        return payload
+        return _attach_provider_telemetry(payload,row.telemetry)
     # Recover committed task creation by the stable internal route identity.
     task=await db.scalar(select(AgentTask).where(AgentTask.organization_id==principal.organization_id,
         AgentTask.user_id==principal.user_id,AgentTask.request_id==row.id))
@@ -975,7 +873,7 @@ async def replay(db,principal,row):
         result=tasks.view(task)
         row.result={**result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'};row.status='completed'
         row.context_data={**row.context_data,'foreground_task_id':task.id}
-        await db.commit();return row.result
+        await db.commit();return _attach_provider_telemetry(dict(row.result),row.telemetry)
     if row.status!='dispatching' and tasks.now()-row.updated_at>timedelta(seconds=30):
         row.status='failed';row.result=clarification('Pichhli routing complete nahi hui. Koi success assume nahi ki. Naya message bhejein.','routing_interrupted')
         await db.commit();return {**row.result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'}

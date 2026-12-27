@@ -14,7 +14,19 @@ from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.tally_warehouse import DimTallyLedger, TallySyncWatermark
-from app.services.routing.intent_router import TimePeriod, resolve_time_period
+from app.services.routing.intent_router import (
+    BOOL_FILTER_FIELDS,
+    DimensionName,
+    FilterFieldName,
+    FilterOp,
+    HavingFilter,
+    HavingOp,
+    MetricName,
+    NUMERIC_FILTER_FIELDS,
+    SemanticFilter,
+    TimePeriod,
+    resolve_time_period,
+)
 from app.services.tally.tally_warehouse_sync import analytics_session
 
 logger = logging.getLogger(__name__)
@@ -46,56 +58,6 @@ DatasetName = Literal[
     "company_profile",
 ]
 
-MetricName = Literal[
-    "total_spend",
-    "total_sales",
-    "total_amount",
-    "total_qty",
-    "avg_rate",
-    "total_discount",
-    "voucher_count",
-    "net_tax_amount",
-    "closing_balance",
-    "closing_qty",
-    "closing_value",
-    "overdue_amount",
-]
-
-DimensionName = Literal[
-    "item_name",
-    "party_name",
-    "voucher_type",
-    "voucher_date",
-    "month",
-    "gst_rate",
-    "ledger_group",
-    "parent_group",
-    "hsn_code",
-    "bill_ref",
-    "unit",
-    "gstin",
-    "state",
-    "gst_registration_type",
-    "is_gst_on",
-    "books_from",
-]
-
-FilterFieldName = Literal[
-    "party_name",
-    "item_name",
-    "voucher_type",
-    "gst_rate",
-    "ledger_group",
-    "parent_group",
-    "hsn_code",
-    "is_supplier",
-    "is_customer",
-    "unit",
-    "bill_type",
-    "gstin",
-    "state",
-]
-
 CURRENCY_METRICS: frozenset[str] = frozenset(
     {
         "total_spend",
@@ -111,38 +73,6 @@ CURRENCY_METRICS: frozenset[str] = frozenset(
 )
 QTY_METRICS: frozenset[str] = frozenset({"total_qty", "closing_qty"})
 UNIT_BOUNDED_METRICS: frozenset[str] = frozenset({"total_qty", "avg_rate", "closing_qty"})
-NUMERIC_FILTER_FIELDS: frozenset[str] = frozenset({"gst_rate"})
-BOOL_FILTER_FIELDS: frozenset[str] = frozenset({"is_supplier", "is_customer"})
-
-
-class SemanticFilter(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    field: FilterFieldName
-    op: Literal["eq", "in", "gte", "lte"]
-    value: str | None = Field(default=None, max_length=250)
-    values: list[str] | None = Field(default=None, max_length=20)
-
-    @model_validator(mode="after")
-    def _validate_operands(self):
-        if self.op == "in":
-            if not self.values or self.value is not None:
-                raise ValueError("Filter op 'in' requires non-empty 'values' and value=None")
-            if any(not isinstance(v, str) or not v.strip() for v in self.values):
-                raise ValueError("Filter 'values' must be non-empty strings")
-        else:
-            if not self.value or not self.value.strip() or self.values is not None:
-                raise ValueError("Scalar filter op requires non-empty 'value' and values=None")
-        if self.field in NUMERIC_FILTER_FIELDS:
-            items = self.values if self.op == "in" else [self.value]
-            for raw in items or []:
-                Decimal(raw.strip())
-        elif self.field in BOOL_FILTER_FIELDS:
-            if self.op != "eq":
-                raise ValueError("Boolean filter only supports 'eq'")
-            if self.value.strip().casefold() not in ("true", "false", "1", "0", "yes", "no"):
-                raise ValueError("Invalid boolean filter value")
-        return self
 
 
 DATASET_SPECS: dict[str, dict[str, Any]] = {
@@ -190,6 +120,12 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
             "is_supplier": "COALESCE(pl.is_supplier, FALSE)",
             "is_customer": "COALESCE(pl.is_customer, FALSE)",
         },
+        "null_col": {
+            "hsn_code": "s.hsn_code",
+            "gst_rate": "COALESCE(i.gst_rate, s.gst_rate)",
+            "unit": "COALESCE(i.unit, s.base_unit)",
+            "parent_group": "s.parent_group",
+        },
     },
     "sales_items": {
         "from_sql": (
@@ -235,6 +171,12 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
             "is_supplier": "COALESCE(pl.is_supplier, FALSE)",
             "is_customer": "COALESCE(pl.is_customer, FALSE)",
         },
+        "null_col": {
+            "hsn_code": "s.hsn_code",
+            "gst_rate": "COALESCE(i.gst_rate, s.gst_rate)",
+            "unit": "COALESCE(i.unit, s.base_unit)",
+            "parent_group": "s.parent_group",
+        },
     },
     "vouchers": {
         "from_sql": (
@@ -255,12 +197,22 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
             "voucher_type": "v.voucher_type",
             "voucher_date": "TO_CHAR(v.voucher_date, 'YYYY-MM-DD')",
             "month": "TO_CHAR(v.voucher_date, 'YYYY-MM')",
+            "reference_no": "v.reference_no",
+            "voucher_number": "v.voucher_number",
         },
         "filters": {
             "party_name": "LOWER(COALESCE(v.party_name, ''))",
             "voucher_type": "LOWER(v.voucher_type)",
+            "reference_no": "LOWER(COALESCE(v.reference_no, ''))",
+            "voucher_number": "LOWER(COALESCE(v.voucher_number, ''))",
+            "total_amount": "v.total_amount",
             "is_supplier": "COALESCE(pl.is_supplier, FALSE)",
             "is_customer": "COALESCE(pl.is_customer, FALSE)",
+        },
+        "null_col": {
+            "reference_no": "v.reference_no",
+            "voucher_number": "v.voucher_number",
+            "party_name": "v.party_name",
         },
     },
     "ledger_balances": {
@@ -285,9 +237,18 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
             "parent_group": "LOWER(COALESCE(l.parent_group, ''))",
             "ledger_group": "LOWER(COALESCE(l.parent_group, ''))",
             "gstin": "LOWER(COALESCE(l.gstin, ''))",
+            "gst_registration_type": "LOWER(COALESCE(l.gst_registration_type, ''))",
             "state": "LOWER(COALESCE(l.state, ''))",
+            "closing_balance": "l.closing_balance",
             "is_supplier": "l.is_supplier",
             "is_customer": "l.is_customer",
+        },
+        "null_col": {
+            "gstin": "l.gstin",
+            "gst_registration_type": "l.gst_registration_type",
+            "state": "l.state",
+            "parent_group": "l.parent_group",
+            "ledger_group": "l.parent_group",
         },
     },
     "company_profile": {
@@ -329,6 +290,13 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
             "hsn_code": "LOWER(COALESCE(s.hsn_code, ''))",
             "gst_rate": "s.gst_rate",
             "unit": "LOWER(COALESCE(s.base_unit, ''))",
+            "closing_qty": "s.closing_qty",
+        },
+        "null_col": {
+            "hsn_code": "s.hsn_code",
+            "gst_rate": "s.gst_rate",
+            "unit": "s.base_unit",
+            "parent_group": "s.parent_group",
         },
     },
     "bills_outstanding": {
@@ -374,11 +342,17 @@ DATASET_SPECS: dict[str, dict[str, Any]] = {
             "ledger_group": "COALESCE(vl.ledger_group, 'Unassigned')",
             "voucher_date": "TO_CHAR(bm.bill_date, 'YYYY-MM-DD')",
             "month": "TO_CHAR(bm.bill_date, 'YYYY-MM')",
+            "overdue_days": "GREATEST(0, (:today_date - bm.effective_due_date))",
         },
         "filters": {
             "party_name": "LOWER(vl.ledger_name)",
             "ledger_group": "LOWER(COALESCE(vl.ledger_group, ''))",
             "bill_type": "LOWER(COALESCE(vl.bill_type, ''))",
+            "overdue_days": "GREATEST(0, (:today_date - bm.effective_due_date))",
+        },
+        "null_col": {
+            "bill_type": "vl.bill_type",
+            "ledger_group": "vl.ledger_group",
         },
     },
 }
@@ -391,6 +365,7 @@ class SemanticQuery(BaseModel):
     metrics: list[MetricName] = Field(min_length=1, max_length=6)
     dimensions: list[DimensionName] = Field(default_factory=list, max_length=4)
     filters: list[SemanticFilter] = Field(default_factory=list, max_length=8)
+    having: list[HavingFilter] = Field(default_factory=list, max_length=4)
     order_by: str | None = Field(default=None, max_length=40)
     order_dir: Literal["asc", "desc"] = "desc"
     limit: int = Field(default=25, ge=1, le=100)
@@ -413,6 +388,9 @@ class SemanticQuery(BaseModel):
         bad_filters = [f.field for f in self.filters if f.field not in spec["filters"]]
         if bad_filters:
             raise ValueError(f"Unsupported filter(s) {bad_filters} for dataset {self.dataset}")
+        bad_having = [h.field for h in self.having if h.field not in spec["metrics"]]
+        if bad_having:
+            raise ValueError(f"Unsupported having metric(s) {bad_having} for dataset {self.dataset}")
         if self.order_by is not None and self.order_by not in set(self.metrics) | set(self.dimensions):
             raise ValueError(f"order_by '{self.order_by}' must appear in metrics or dimensions")
         if self.from_date and self.to_date and self.from_date > self.to_date:
@@ -428,6 +406,8 @@ class QueryPatch(BaseModel):
     set_dimensions: list[DimensionName] | None = Field(default=None, max_length=4)
     add_or_replace_filters: list[SemanticFilter] | None = Field(default=None, max_length=8)
     remove_filter_fields: list[FilterFieldName] | None = Field(default=None, max_length=8)
+    set_having: list[HavingFilter] | None = Field(default=None, max_length=4)
+    clear_having: bool = False
     set_time_period: TimePeriod | None = None
     clear_time_period: bool = False
     set_order_by: str | None = Field(default=None, max_length=40)
@@ -487,6 +467,13 @@ def apply_query_patch(
             filters_by_field[flt.field] = flt
     filters = list(filters_by_field.values())
 
+    if patch.clear_having:
+        having: list[HavingFilter] = []
+    elif patch.set_having is not None:
+        having = list(patch.set_having)
+    else:
+        having = [h for h in prior.having if h.field in spec["metrics"]]
+
     from_date = prior.from_date
     to_date = prior.to_date
     time_period = None
@@ -510,6 +497,7 @@ def apply_query_patch(
         metrics=metrics,
         dimensions=dimensions,
         filters=filters,
+        having=having,
         order_by=order_by,
         order_dir=order_dir,
         limit=limit,
@@ -533,6 +521,8 @@ def effective_dimensions(query: SemanticQuery) -> tuple[list[str], bool]:
 
 def _coerce_filter_param(field: str, raw_val: str) -> Any:
     text_val = raw_val.strip()
+    if field == "overdue_days":
+        return int(Decimal(text_val))
     if field in NUMERIC_FILTER_FIELDS:
         return Decimal(text_val)
     if field in BOOL_FILTER_FIELDS:
@@ -586,9 +576,14 @@ def compile_semantic_query(
 
     for idx, flt in enumerate(query.filters):
         col_expr = spec["filters"][flt.field]
+        null_expr = (spec.get("null_col") or {}).get(flt.field, col_expr)
         pname = f"p_{idx}"
         is_lineage_group = query.dataset == "ledger_balances" and flt.field in ("ledger_group", "parent_group")
-        if flt.op == "eq":
+        if flt.op == "is_null":
+            where_parts.append(f"({null_expr} IS NULL)")
+        elif flt.op == "is_not_null":
+            where_parts.append(f"({null_expr} IS NOT NULL)")
+        elif flt.op == "eq":
             params[pname] = _coerce_filter_param(flt.field, flt.value or "")
             if is_lineage_group:
                 where_parts.append(
@@ -597,9 +592,24 @@ def compile_semantic_query(
                 )
             else:
                 where_parts.append(f"{col_expr} = :{pname}")
+        elif flt.op == "ne":
+            params[pname] = _coerce_filter_param(flt.field, flt.value or "")
+            if is_lineage_group:
+                where_parts.append(
+                    f"NOT (LOWER(COALESCE(l.parent_group, '')) = :{pname} "
+                    f"OR COALESCE(l.group_lineage, '') LIKE '%|' || :{pname} || '|%')"
+                )
+            else:
+                where_parts.append(f"({col_expr} IS DISTINCT FROM :{pname})")
+        elif flt.op == "gt":
+            params[pname] = _coerce_filter_param(flt.field, flt.value or "")
+            where_parts.append(f"{col_expr} > :{pname}")
         elif flt.op == "gte":
             params[pname] = _coerce_filter_param(flt.field, flt.value or "")
             where_parts.append(f"{col_expr} >= :{pname}")
+        elif flt.op == "lt":
+            params[pname] = _coerce_filter_param(flt.field, flt.value or "")
+            where_parts.append(f"{col_expr} < :{pname}")
         elif flt.op == "lte":
             params[pname] = _coerce_filter_param(flt.field, flt.value or "")
             where_parts.append(f"{col_expr} <= :{pname}")
@@ -620,6 +630,14 @@ def compile_semantic_query(
             else:
                 where_parts.append(f"{col_expr} IN ({', '.join(ph_list)})")
 
+    having_parts: list[str] = []
+    _having_ops = {"eq": "=", "ne": "!=", "gt": ">", "gte": ">=", "lt": "<", "lte": "<="}
+    for h_idx, hflt in enumerate(query.having):
+        hname = f"h_{h_idx}"
+        metric_expr = spec["metrics"][hflt.field]
+        params[hname] = int(Decimal(hflt.value.strip())) if hflt.field == "voucher_count" else Decimal(hflt.value.strip())
+        having_parts.append(f"{metric_expr} {_having_ops[hflt.op]} :{hname}")
+
     order_key = query.order_by or query.metrics[0]
     order_alias = valid_order_aliases[order_key]
     order_dir = "ASC" if query.order_dir == "asc" else "DESC"
@@ -636,6 +654,8 @@ def compile_semantic_query(
     ])
     if group_parts:
         sql_lines.append(f"GROUP BY {', '.join(group_parts)}")
+    if having_parts:
+        sql_lines.append(f"HAVING {' AND '.join(having_parts)}")
     order_clause = f"ORDER BY {order_alias} {order_dir} NULLS LAST"
     if order_key == "voucher_date" and spec["date_col"] is not None:
         for tie_m in ("total_spend", "total_sales", "total_amount", "closing_value", "closing_balance", "overdue_amount"):

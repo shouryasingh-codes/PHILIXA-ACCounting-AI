@@ -1,22 +1,15 @@
 """Governed SemanticQuery planner, multi-turn AST patcher, and Hinglish analytical response builder."""
 from __future__ import annotations
 
-import asyncio
 from decimal import Decimal
-import json
 import logging
-import os
-from typing import Any, Literal
-from urllib.parse import urlparse
+from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 
-from app.ai import groq_gateway
-from app.ai.provider import GroqProvider, _post_json
-from app.core.config import get_settings
 from app.services.purchase import purchase_draft_service as drafts
-from app.services.routing.intent_router import AnalyticsSpec, _term_in_message
+from app.services.routing.intent_router import AnalyticsSpec, HavingFilter, _term_in_message
 from app.services.tally.semantic_query import (
     CURRENCY_METRICS,
     DATASET_SPECS,
@@ -27,61 +20,11 @@ from app.services.tally.semantic_query import (
     apply_query_patch,
     execute_semantic_query,
     get_nearest_voucher_dates,
-    resolve_query_dates,
 )
 from app.services.tally.supplier_purchase_read import _fmt_inr
 
 logger = logging.getLogger(__name__)
 _UNSET = object()
-
-ANALYTICS_SYSTEM = """Compile CURRENT Tally accounting question into SemanticQuery JSON (or QueryPatch if follow-up to prior_query). Never write SQL or compute calendar dates.
-Datasets & rules:
-- company_profile: company GST setting (`is_gst_on`), GSTIN (`gstin`), state (`state`), books_from (`books_from`); metric `voucher_count`.
-- purchase_items: historical purchases (`total_spend`,`total_qty`,`avg_rate`,`total_discount`,`voucher_count`,`net_tax_amount`); dims (`item_name`,`party_name`,`month`,`gst_rate`,`hsn_code`,`parent_group`,`unit`).
-- sales_items: historical sales (`total_sales`,`total_qty`,`avg_rate`,`total_discount`,`voucher_count`,`net_tax_amount`); same dims.
-- vouchers: voucher headers (`total_amount`,`total_spend`,`total_sales`,`voucher_count`); dims (`party_name`,`voucher_type`,`month`). Use for voucher-type summaries or overall voucher counts/totals.
-- ledger_balances: ledger master balances & GST metadata (`closing_balance`,`voucher_count`); dims (`party_name`,`parent_group`,`ledger_group`,`gstin`,`state`,`gst_registration_type`); filters (`party_name`,`parent_group`,`ledger_group`,`gstin`,`state`,`is_supplier`='true',`is_customer`='true'). Use "suppliers" -> is_supplier='true', "customers" -> is_customer='true', group queries (e.g. Fixed Assets, Sundry Debtors) -> ledger_group filter.
-- stock_balances: current closing stock, valuation, HSN & GST rate (`closing_qty`,`closing_value`,`voucher_count`); dims (`item_name`,`parent_group`,`hsn_code`,`gst_rate`,`unit`).
-- bills_outstanding: bill-wise ledger refs (`total_amount`,`overdue_amount`,`voucher_count`); dims (`party_name`,`bill_ref`,`ledger_group`,`month`).
-Follow-ups: If prior_query is present and current message modifies time/filter/limit/metric/dimension of prior_query (e.g. "Aur pichhle mahine?", "Ab sirf TimeNet ka"), return action='patch' with patch only.
-Time ranges: Always set time_period (or set_time_period) with exact verbatim quote from message; never invent ISO dates for relative words ("pichhle mahine", "is saal"). If no date range asked, leave time_period=null, from_date=null, to_date=null.
-Filters: For comparing 2+ suppliers/items ("A aur B compare karo"), use op='in' with values=['A','B']. Always quote filter names accurately from message. Set order_by cleanly to a metric or dimension in the query."""
-
-
-class AnalyticsPlan(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    action: Literal["query", "patch", "clarify"]
-    query: SemanticQuery | None = None
-    patch: QueryPatch | None = None
-    clarification: str | None = Field(default=None, max_length=250)
-
-    @model_validator(mode="after")
-    def _validate_plan(self):
-        if self.action == "query" and self.query is None:
-            raise ValueError("action='query' requires 'query'")
-        if self.action == "patch" and self.patch is None:
-            raise ValueError("action='patch' requires 'patch'")
-        if self.action == "clarify" and not (self.clarification and self.clarification.strip()):
-            raise ValueError("action='clarify' requires 'clarification'")
-        return self
-
-
-def analytics_schema() -> dict[str, Any]:
-    def _compact(node: Any) -> Any:
-        if isinstance(node, list):
-            return [_compact(v) for v in node]
-        if isinstance(node, dict):
-            return {k: _compact(v) for k, v in node.items() if k not in ("title", "default")}
-        return node
-
-    schema = _compact(AnalyticsPlan.model_json_schema())
-    if isinstance(schema.get("properties"), dict):
-        schema["required"] = list(schema["properties"])
-    for definition in schema.get("$defs", {}).values():
-        if definition.get("type") == "object" and isinstance(definition.get("properties"), dict):
-            definition["required"] = list(definition["properties"])
-    return schema
 
 
 def _sanitize_filter_grounding(query: SemanticQuery, message: str, prior_query: SemanticQuery | None) -> SemanticQuery:
@@ -104,94 +47,67 @@ def _sanitize_filter_grounding(query: SemanticQuery, message: str, prior_query: 
     return query.model_copy(update={"filters": cleaned})
 
 
-async def _plan_gemini(user_json: str, *, timeout_seconds: float = 10) -> str:
-    from app.ai.engine_manager import call_gemini_json
-
-    content, _ = await call_gemini_json(
-        ANALYTICS_SYSTEM,
-        user_json,
-        schema=analytics_schema(),
-        timeout_seconds=timeout_seconds,
-        max_output_tokens=768,
+def _purchase_history_analytics_spec(decision: Any) -> AnalyticsSpec:
+    """Compile legacy purchase_history_read decisions into unified universal filters."""
+    filters: list[SemanticFilter] = []
+    if decision.party_name:
+        filters.append(SemanticFilter(field="party_name", op="eq", value=decision.party_name))
+    if decision.item_name:
+        filters.append(SemanticFilter(field="item_name", op="eq", value=decision.item_name))
+    if decision.ranking == "latest":
+        return AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_amount", "total_qty"],
+            dimensions=["voucher_date", "party_name", "item_name"],
+            filters=filters,
+            order_by="voucher_date",
+            order_dir="desc",
+            limit=25 if filters else 5,
+        )
+    if decision.ranking == "top_supplier":
+        return AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_spend", "total_qty", "voucher_count"] if decision.item_name else ["total_spend", "voucher_count"],
+            dimensions=["party_name"],
+            filters=filters,
+            order_by="total_spend",
+            order_dir="desc",
+            limit=25,
+        )
+    if decision.ranking == "top_spend":
+        return AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_spend", "total_qty"],
+            dimensions=["item_name", "party_name"],
+            filters=filters,
+            order_by="total_spend",
+            order_dir="desc",
+            limit=25,
+        )
+    if decision.ranking == "top_qty":
+        return AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_qty", "total_spend"],
+            dimensions=["item_name", "party_name"],
+            filters=filters,
+            order_by="total_qty",
+            order_dir="desc",
+            limit=25,
+        )
+    return AnalyticsSpec(
+        op="query",
+        dataset="purchase_items",
+        metrics=["total_qty", "total_spend"],
+        dimensions=["party_name", "item_name"],
+        filters=filters,
+        order_by="total_spend",
+        order_dir="desc",
+        limit=25,
     )
-    return content
-
-
-async def _plan_groq(user_json: str) -> str:
-    settings = get_settings()
-    provider = GroqProvider(settings)
-    key = settings.ai_api_key or settings.groq_api_key
-    if not key or not groq_gateway.enabled() or urlparse(provider.base_url).hostname != "api.groq.com":
-        raise RuntimeError("Groq analytics planner unavailable")
-    body = {
-        "model": "openai/gpt-oss-20b",
-        "temperature": 0,
-        "reasoning_effort": "low",
-        "max_completion_tokens": 900,
-        "messages": [
-            {"role": "system", "content": ANALYTICS_SYSTEM},
-            {"role": "user", "content": user_json},
-        ],
-        "response_format": {
-            "type": "json_schema",
-            "json_schema": {"name": "analytics_plan", "strict": True, "schema": analytics_schema()},
-        },
-    }
-    data = await asyncio.wait_for(
-        asyncio.to_thread(_post_json, provider.base_url, body, {"Authorization": "Bearer " + key}, timeout_seconds=8, max_attempts=1),
-        timeout=9,
-    )
-    return data["choices"][0]["message"]["content"]
-
-
-async def plan_analytics_query(
-    message: str,
-    context: dict[str, Any],
-) -> tuple[SemanticQuery | None, str | None]:
-    """Plan and validate a SemanticQuery or QueryPatch against server time and message evidence."""
-    last_read = context.get("last_read") or {}
-    raw_prior = last_read.get("semantic_query")
-    prior_query = SemanticQuery.model_validate(raw_prior) if isinstance(raw_prior, dict) else None
-    today_date = context.get("today_date")
-
-    user_json = json.dumps(
-        {
-            "current_message": message,
-            "prior_query": raw_prior,
-        },
-        ensure_ascii=False,
-    )
-
-    from app.ai.engine_manager import EngineRequestError, EngineTimeout, get_active_engine
-
-    engine = await get_active_engine()
-    failover_enabled = os.getenv("PHILIXA_CROSS_PROVIDER_FAILOVER", "1") == "1"
-
-    if engine == "gemini":
-        try:
-            raw_content = await _plan_gemini(user_json, timeout_seconds=10)
-        except (EngineRequestError, EngineTimeout) as exc:
-            eligible = isinstance(exc, EngineTimeout) or exc.status in (404, 429, 500, 502, 503, 504)
-            if failover_enabled and eligible:
-                raw_content = await _plan_groq(user_json)
-            else:
-                raise
-    else:
-        raw_content = await _plan_groq(user_json)
-
-    plan = AnalyticsPlan.model_validate_json(raw_content)
-    if plan.action == "clarify":
-        return None, plan.clarification
-
-    if plan.action == "patch":
-        if prior_query is None or plan.patch is None:
-            return None, "Pichhli query ka context abhi available nahi hai; kripya poora sawal poochhein."
-        patched = apply_query_patch(prior_query, plan.patch, today_date=today_date, message=message)
-        return _sanitize_filter_grounding(patched, message, prior_query), None
-
-    assert plan.query is not None
-    dated = resolve_query_dates(plan.query, today_date=today_date, message=message)
-    return _sanitize_filter_grounding(dated, message, prior_query), None
 
 
 _METRIC_LABELS: dict[str, str] = {
@@ -226,6 +142,9 @@ _DIM_LABELS: dict[str, str] = {
     "gst_registration_type": "GST Reg Type",
     "is_gst_on": "GST Enabled",
     "books_from": "Books From",
+    "reference_no": "Invoice / Ref No.",
+    "voucher_number": "Voucher No.",
+    "overdue_days": "Overdue (Days)",
 }
 
 _DATASET_TITLES: dict[str, str] = {
@@ -283,8 +202,22 @@ def _format_analytics_response(
     match_prefix = f"Matched ({', '.join(match_notes)}): " if match_notes else ""
 
     if not rows:
-        period_note = f" ({period_str})" if period_str else ""
-        headline = f"**{company_name}** mein is query/period{period_note} ke liye koi matching Tally record nahi mila."
+        is_neg_stock = (
+            query.dataset == "stock_balances"
+            and any(f.field == "closing_qty" and f.op in ("lt", "lte") and f.value is not None and Decimal(f.value) == 0 for f in query.filters)
+        )
+        is_dup_check = (
+            query.dataset == "vouchers"
+            and any(h.field == "voucher_count" and h.op in ("gt", "gte") and Decimal(h.value) >= 1 for h in query.having)
+            and any(f.field == "reference_no" and f.op == "is_not_null" for f in query.filters)
+        )
+        if is_neg_stock:
+            headline = f"**{company_name}** mein abhi koi negative stock item nahi hai (sabhi synced items ka closing stock >= 0 hai)."
+        elif is_dup_check:
+            headline = f"**{company_name}** mein koi duplicate invoice/reference number nahi mila."
+        else:
+            period_note = f" ({period_str})" if period_str else ""
+            headline = f"**{company_name}** mein is query/period{period_note} ke liye koi matching Tally record nahi mila."
     elif query.dataset == "company_profile":
         r0 = rows[0]
         parts = []
@@ -399,7 +332,7 @@ _DEFAULT_DATASET_METRICS: dict[str, list[str]] = {
 
 
 def _spec_filters(spec: AnalyticsSpec) -> list[SemanticFilter]:
-    out: list[SemanticFilter] = []
+    out: list[SemanticFilter] = list(spec.filters or [])
     if len(spec.parties) == 1:
         out.append(SemanticFilter(field="party_name", op="eq", value=spec.parties[0]))
     elif len(spec.parties) > 1:
@@ -423,18 +356,31 @@ def compile_analytics_spec(
     report_dates: list[dict[str, Any]] | None = None,
     prior_query: SemanticQuery | None = None,
 ) -> SemanticQuery:
-    """Deterministically compile single-call AnalyticsSpec (+ server-resolved report_dates) into SemanticQuery."""
+    """Deterministically compile single-call AnalyticsSpec (+ server-resolved report_dates) into SemanticQuery.
+
+    Fails loudly with ValueError instead of silently stripping unsupported metrics, dimensions, filters, or having.
+    """
     dates = {d["field"]: d["value"] for d in (report_dates or []) if isinstance(d, dict) and d.get("field") and d.get("value")}
     from_date = dates.get("from_date")
     to_date = dates.get("to_date") or dates.get("as_of")
     new_filters = _spec_filters(spec)
+    new_having: list[HavingFilter] = list(spec.having or [])
 
     if spec.op == "patch" and prior_query is not None:
         dataset = spec.dataset or prior_query.dataset
         ds_spec = DATASET_SPECS[dataset]
-        filtered = [f for f in new_filters if f.field in ds_spec["filters"]]
-        set_metrics = [m for m in spec.metrics if m in ds_spec["metrics"]] or None
-        set_dims = [d for d in spec.dimensions if d in ds_spec["dimensions"]] if spec.dimensions else None
+        bad_f = [f.field for f in new_filters if f.field not in ds_spec["filters"]]
+        if bad_f:
+            raise ValueError(f"Unsupported filter(s) {bad_f} for dataset {dataset}")
+        bad_m = [m for m in spec.metrics if m not in ds_spec["metrics"]]
+        if bad_m:
+            raise ValueError(f"Unsupported metric(s) {bad_m} for dataset {dataset}")
+        bad_d = [d for d in spec.dimensions if d not in ds_spec["dimensions"]]
+        if bad_d:
+            raise ValueError(f"Unsupported dimension(s) {bad_d} for dataset {dataset}")
+        bad_h = [h.field for h in new_having if h.field not in ds_spec["metrics"]]
+        if bad_h:
+            raise ValueError(f"Unsupported having metric(s) {bad_h} for dataset {dataset}")
         remove_fields = (
             [f.field for f in prior_query.filters]
             if spec.clear_filters
@@ -442,10 +388,12 @@ def compile_analytics_spec(
         )
         patch = QueryPatch(
             set_dataset=spec.dataset,
-            set_metrics=set_metrics,
-            set_dimensions=set_dims,
-            add_or_replace_filters=filtered or None,
+            set_metrics=list(spec.metrics) or None,
+            set_dimensions=list(spec.dimensions) if spec.dimensions else None,
+            add_or_replace_filters=new_filters or None,
             remove_filter_fields=remove_fields,
+            set_having=new_having if new_having else None,
+            clear_having=spec.clear_filters and not new_having,
             clear_time_period=spec.clear_period,
             set_order_by=spec.order_by,
             set_order_dir=spec.order_dir,
@@ -460,10 +408,21 @@ def compile_analytics_spec(
     if dataset == "company_profile" and (spec.parties or spec.ledger_group):
         dataset = "ledger_balances"
     ds_spec = DATASET_SPECS[dataset]
-    metrics = [m for m in spec.metrics if m in ds_spec["metrics"]]
-    if not metrics:
-        metrics = list(_DEFAULT_DATASET_METRICS[dataset])
-    dimensions = [d for d in spec.dimensions if d in ds_spec["dimensions"]]
+    bad_m = [m for m in spec.metrics if m not in ds_spec["metrics"]]
+    if bad_m:
+        raise ValueError(f"Unsupported metric(s) {bad_m} for dataset {dataset}")
+    bad_d = [d for d in spec.dimensions if d not in ds_spec["dimensions"]]
+    if bad_d:
+        raise ValueError(f"Unsupported dimension(s) {bad_d} for dataset {dataset}")
+    bad_f = [f.field for f in new_filters if f.field not in ds_spec["filters"]]
+    if bad_f:
+        raise ValueError(f"Unsupported filter(s) {bad_f} for dataset {dataset}")
+    bad_h = [h.field for h in new_having if h.field not in ds_spec["metrics"]]
+    if bad_h:
+        raise ValueError(f"Unsupported having metric(s) {bad_h} for dataset {dataset}")
+
+    metrics = list(spec.metrics) if spec.metrics else list(_DEFAULT_DATASET_METRICS[dataset])
+    dimensions = list(spec.dimensions)
     if dataset == "company_profile" and not dimensions:
         dimensions = ["is_gst_on", "gstin", "state", "books_from"]
     elif dataset == "ledger_balances":
@@ -474,7 +433,7 @@ def compile_analytics_spec(
     elif dataset == "stock_balances":
         if any(d in ("hsn_code", "gst_rate") for d in dimensions) and "item_name" not in dimensions and len(dimensions) < 4:
             dimensions = ["item_name", *dimensions]
-    filters = [f for f in new_filters if f.field in ds_spec["filters"]]
+    filters = new_filters
     order_by = spec.order_by if (spec.order_by in set(metrics) | set(dimensions)) else metrics[0]
     order_dir = spec.order_dir or "desc"
     limit = spec.limit or 25
@@ -483,6 +442,7 @@ def compile_analytics_spec(
         metrics=metrics,
         dimensions=dimensions,
         filters=filters,
+        having=new_having,
         order_by=order_by,
         order_dir=order_dir,
         limit=limit,
@@ -526,7 +486,8 @@ async def run_analytics_query(
             )
             clarification_msg = None
         else:
-            planned_query, clarification_msg = await plan_analytics_query(message, context)
+            planned_query = None
+            clarification_msg = "Aap kis data ya period ki report chahte hain? Thoda clear batayein."
     except (ValidationError, ValueError):
         return {
             "response": "Is query ka structure clear nahi ban paya. Kripya metric aur filter thoda clear likhkar dubara poochhein.",

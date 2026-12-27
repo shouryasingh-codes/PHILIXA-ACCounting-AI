@@ -405,7 +405,12 @@ def compile_analytics_spec(
         return patched
 
     dataset = spec.dataset or "purchase_items"
-    if dataset == "company_profile" and (spec.parties or spec.ledger_group):
+    has_ledger_filter = bool(
+        spec.parties
+        or spec.ledger_group
+        or any(f.field in ("party_name", "ledger_group", "parent_group") for f in new_filters)
+    )
+    if dataset == "company_profile" and has_ledger_filter:
         dataset = "ledger_balances"
     ds_spec = DATASET_SPECS[dataset]
     bad_m = [m for m in spec.metrics if m not in ds_spec["metrics"]]
@@ -426,7 +431,8 @@ def compile_analytics_spec(
     if dataset == "company_profile" and not dimensions:
         dimensions = ["is_gst_on", "gstin", "state", "books_from"]
     elif dataset == "ledger_balances":
-        if spec.ledger_group and not dimensions:
+        has_group_filter = bool(spec.ledger_group) or any(f.field in ("ledger_group", "parent_group") for f in new_filters)
+        if has_group_filter and not dimensions:
             dimensions = ["party_name"]
         elif any(d in ("gstin", "state", "gst_registration_type") for d in dimensions) and "party_name" not in dimensions and len(dimensions) < 4:
             dimensions = ["party_name", *dimensions]

@@ -1362,3 +1362,60 @@ async def test_pr4_symmetric_failover_telemetry_and_dynamic_labels(monkeypatch):
     monkeypatch.setattr(irm, "_classify_gemini", gemini_mock)
     with pytest.raises(irm.RoutingOutputError):
         await irm.classify("help me", {}, "r" * 32)
+
+
+def test_pr41_semantic_filter_normalization_and_company_profile_redirect():
+    # Redundant matching value+values on scalar op
+    f_gst = SemanticFilter(field="gst_rate", op="eq", value="18", values=["18"])
+    assert f_gst.value == "18" and f_gst.values is None
+
+    # Trailing single '%' stripped on gst_rate
+    f_gst_pct = SemanticFilter(field="gst_rate", op="eq", value="18%", values=["18"])
+    assert f_gst_pct.value == "18" and f_gst_pct.values is None
+
+    # Double '%%' still rejected
+    with pytest.raises(ValidationError):
+        SemanticFilter(field="gst_rate", op="eq", value="18%%")
+
+    # Conflicting value vs values still rejected
+    with pytest.raises(ValidationError):
+        SemanticFilter(field="gst_rate", op="eq", value="18", values=["12"])
+
+    # Multi-item values on scalar op still rejected
+    with pytest.raises(ValidationError):
+        SemanticFilter(field="gst_rate", op="eq", value="18", values=["18", "12"])
+
+    # Empty string value and empty list values normalized for is_null
+    f_null = SemanticFilter(field="gstin", op="is_null", value="", values=[])
+    assert f_null.value is None and f_null.values is None
+
+    # Non-empty value on is_null still rejected
+    with pytest.raises(ValidationError):
+        SemanticFilter(field="gstin", op="is_null", value="abc")
+
+    # Redundant matching single-item value on 'in' op normalized
+    f_in = SemanticFilter(field="party_name", op="in", value="TimeNet", values=["TimeNet"])
+    assert f_in.value is None and f_in.values == ["TimeNet"]
+
+    # company_profile + SemanticFilter(party_name) redirects to ledger_balances & prepends party_name
+    q_party = compile_analytics_spec(
+        AnalyticsSpec(
+            op="query",
+            dataset="company_profile",
+            dimensions=["gstin", "state"],
+            filters=[SemanticFilter(field="party_name", op="eq", value="TimeNet")],
+        )
+    )
+    assert q_party.dataset == "ledger_balances"
+    assert q_party.dimensions == ["party_name", "gstin", "state"]
+
+    # ledger_balances + SemanticFilter(ledger_group) defaults dimensions=['party_name']
+    q_grp = compile_analytics_spec(
+        AnalyticsSpec(
+            op="query",
+            dataset="ledger_balances",
+            filters=[SemanticFilter(field="ledger_group", op="eq", value="Suspense Account")],
+        )
+    )
+    assert q_grp.dataset == "ledger_balances"
+    assert q_grp.dimensions == ["party_name"]

@@ -3,7 +3,7 @@ import calendar
 import difflib
 import re
 from datetime import date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Literal
 from zoneinfo import ZoneInfo
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -91,16 +91,48 @@ class SemanticFilter(BaseModel):
 
     @model_validator(mode='after')
     def _validate_operands(self):
+        # Normalize strict JSON-schema wire artifacts without relaxing conflicts.
+        if self.values is not None and len(self.values) == 0:
+            self.values = None
+        if self.value is not None and not self.value.strip():
+            self.value = None
+        if self.field == 'gst_rate':
+            if self.value is not None:
+                s = self.value.strip()
+                if s.endswith('%') and not s[:-1].endswith('%'):
+                    self.value = s[:-1].strip()
+            if self.values is not None:
+                norm_vals: list[str] = []
+                for raw in self.values:
+                    s = raw.strip() if isinstance(raw, str) else raw
+                    if isinstance(s, str) and s.endswith('%') and not s[:-1].endswith('%'):
+                        s = s[:-1].strip()
+                    norm_vals.append(s)
+                self.values = norm_vals
         if self.op in ('is_null', 'is_not_null'):
             if self.value is not None or self.values is not None:
                 raise ValueError(f"Filter op '{self.op}' requires value=None and values=None")
             return self
         if self.op == 'in':
+            if (
+                self.value is not None
+                and self.values
+                and len(self.values) == 1
+                and self.value.strip().casefold() == self.values[0].strip().casefold()
+            ):
+                self.value = None
             if not self.values or self.value is not None:
                 raise ValueError("Filter op 'in' requires non-empty 'values' and value=None")
             if any(not isinstance(v, str) or not v.strip() for v in self.values):
                 raise ValueError("Filter 'values' must be non-empty strings")
         else:
+            if (
+                self.value is not None
+                and self.values
+                and len(self.values) == 1
+                and self.value.strip().casefold() == self.values[0].strip().casefold()
+            ):
+                self.values = None
             if not self.value or not self.value.strip() or self.values is not None:
                 raise ValueError("Scalar filter op requires non-empty 'value' and values=None")
         if self.op in ('gt', 'gte', 'lt', 'lte') and self.field not in NUMERIC_FILTER_FIELDS:
@@ -109,7 +141,10 @@ class SemanticFilter(BaseModel):
             items = self.values if self.op == 'in' else [self.value]
             for raw in items or []:
                 s = raw.strip()
-                dec = Decimal(s)
+                try:
+                    dec = Decimal(s)
+                except InvalidOperation as exc:
+                    raise ValueError('Numeric filter value must be numeric') from exc
                 if not dec.is_finite():
                     raise ValueError('Numeric filter value must be finite')
                 if self.field == 'overdue_days' and dec != dec.to_integral_value():

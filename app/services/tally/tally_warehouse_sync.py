@@ -76,6 +76,7 @@ from app.services.tally.tally_alter_sync_codec import (
 
 RECONCILE_INTERVAL = timedelta(minutes=15)
 
+@asynccontextmanager
 async def analytics_session(
     organization_id: str,
     company_id: str,

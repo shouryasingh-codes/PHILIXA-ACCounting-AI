@@ -1137,4 +1137,82 @@ def test_gemini_timeout_and_500_fall_back_to_next_model(monkeypatch: pytest.Monk
     assert usage3["model"] == "gemini-3.1-flash-lite-preview"
 
 
+def test_gemini_speculative_hedge_wins_on_stalled_primary(monkeypatch: pytest.MonkeyPatch):
+    import time as _time
+
+    monkeypatch.setenv("PHILIXA_GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("PHILIXA_GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+    monkeypatch.setenv("PHILIXA_GEMINI_HEDGE_DELAY_SECONDS", "0.05")
+    called_urls: list[str] = []
+    primary_cancelled = False
+
+    class _HedgeClient:
+        async def post(self, url: str, **kwargs):
+            nonlocal primary_cancelled
+            called_urls.append(url)
+            if "gemini-3.5-flash-lite" in url:
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    primary_cancelled = True
+                    raise
+                return _FakeResponse(200, _gemini_ok_payload('{"intent": "slow"}'))
+            await asyncio.sleep(0.01)
+            return _FakeResponse(200, _gemini_ok_payload('{"intent": "help"}'))
+
+    class _FakeCM:
+        async def __aenter__(self):
+            return _HedgeClient()
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(ai_engine_manager, "get_settings", lambda: SimpleNamespace(gemini_api_key="test-key"))
+    monkeypatch.setattr(ai_engine_manager, "gemini_client", lambda: _FakeCM())
+    t0 = _time.monotonic()
+    output, usage = asyncio.run(call_gemini_json("sys", "user", timeout_seconds=8))
+    elapsed = _time.monotonic() - t0
+
+    assert elapsed < 1.0
+    assert output == '{"intent": "help"}'
+    assert usage["hedged"] is True
+    assert usage["attempts"] == 2
+    assert usage["model"] == "gemini-3.1-flash-lite"
+    assert len(called_urls) == 2
+    assert primary_cancelled is True
+
+
+def test_gemini_fast_primary_skips_hedge(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("PHILIXA_GEMINI_MODEL", "gemini-3.5-flash-lite")
+    monkeypatch.setenv("PHILIXA_GEMINI_FALLBACK_MODEL", "gemini-3.1-flash-lite")
+    monkeypatch.setenv("PHILIXA_GEMINI_HEDGE_DELAY_SECONDS", "0.2")
+    called_urls = _patch_gemini_client(monkeypatch, [_FakeResponse(200, _gemini_ok_payload())])
+
+    output, usage = asyncio.run(call_gemini_json("sys", "user", timeout_seconds=8))
+
+    assert output == '{"intent": "general_chat"}'
+    assert len(called_urls) == 1
+    assert usage["hedged"] is False
+    assert usage["attempts"] == 1
+    assert usage["model"] == "gemini-3.5-flash-lite"
+
+
+def test_gemini_compact_routing_schema_omits_optional_root_required():
+    strict_schema = intent_router_model.routing_schema()
+    assert strict_schema["required"] == list(strict_schema["properties"])
+
+    compact_schema = intent_router_model.gemini_routing_schema()
+    assert compact_schema["required"] == ["intent"]
+
+    wire = ai_engine_manager.gemini_wire_schema(compact_schema)
+    assert wire["required"] == ["intent"]
+
+    parsed = intent_router_model.WireRoute.model_validate_json('{"intent":"help","conversational_reply":"Namaste!"}')
+    assert parsed.intent == "help"
+    assert parsed.conversational_reply == "Namaste!"
+    assert parsed.context_relation == "standalone"
+    assert parsed.document_fields == []
+
+
+
 

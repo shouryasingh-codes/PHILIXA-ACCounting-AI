@@ -29,7 +29,7 @@ async def start_transport():
         return
     # TLS verification remains enabled; no credentials on the shared client.
     client=http_client(timeout=httpx.Timeout(20,connect=5,write=5,pool=2),
-        limits=httpx.Limits(max_connections=10,max_keepalive_connections=5,keepalive_expiry=300),
+        limits=httpx.Limits(max_connections=10,max_keepalive_connections=5,keepalive_expiry=45),
         follow_redirects=False)
     _transports[loop]={'client':client,'owners':1}
 
@@ -178,7 +178,7 @@ def _thinking_config_for(active_model: str) -> dict | None:
 
 
 async def call_gemini_json(system_prompt,user_content,schema=None,timeout_seconds=8,max_output_tokens=4096):
-    """Bounded call within a total deadline with per-attempt timeout and transient fallback."""
+    """Bounded call within a total deadline with speculative tail-hedge and transient fallback."""
     settings=get_settings();key=settings.gemini_api_key
     if not key:raise EngineRequestError('provider_authentication_missing')
     model=os.getenv('PHILIXA_GEMINI_MODEL','gemini-3.1-flash-lite').removeprefix('models/').strip()
@@ -186,51 +186,131 @@ async def call_gemini_json(system_prompt,user_content,schema=None,timeout_second
     fallback_env=os.getenv('PHILIXA_GEMINI_FALLBACK_MODEL')
     fallback_raw=('gemini-3-flash-preview' if fallback_env is None else fallback_env).removeprefix('models/').strip()
     if fallback_raw and not re.fullmatch(r'[A-Za-z0-9._-]{1,100}',fallback_raw):raise EngineRequestError('provider_model_invalid')
+    try:
+        hedge_delay=max(0.0,min(8.0,float(os.getenv('PHILIXA_GEMINI_HEDGE_DELAY_SECONDS','2.8') or '2.8')))
+    except ValueError:
+        hedge_delay=2.8
     base_config={'temperature':0,'maxOutputTokens':int(max_output_tokens),'responseMimeType':'application/json'}
     if schema is not None:base_config['responseJsonSchema']=gemini_wire_schema(schema)
+    transient_statuses=(404,500,502,503,504)
     timing=TransportTiming(model)
-    attempts=1
+    attempts=0
+    hedged=False
+    data=None
     try:
         async with asyncio.timeout(timeout_seconds):
-            deadline=asyncio.get_running_loop().time()+timeout_seconds
+            loop=asyncio.get_running_loop()
+            deadline=loop.time()+timeout_seconds
             async with gemini_client() as client:
                 candidates=[model]
                 if fallback_raw:candidates.append(fallback_raw)
                 if fallback_env is None:candidates.append('gemini-3.1-flash-lite-preview')
                 models_to_try=list(dict.fromkeys(candidates))
-                for attempt_idx,active_model in enumerate(models_to_try,start=1):
-                    attempts=attempt_idx
-                    timing=TransportTiming(active_model)
-                    timing.values['phase']='connection_pool'
+
+                async def _invoke(active_model: str, attempt_timeout: float):
+                    local_timing=TransportTiming(active_model)
+                    local_timing.values['phase']='connection_pool'
                     config=dict(base_config)
                     thinking_cfg=_thinking_config_for(active_model)
                     if thinking_cfg is not None:config['thinkingConfig']=thinking_cfg
                     payload={'systemInstruction':{'parts':[{'text':system_prompt}]},'contents':[{'role':'user','parts':[{'text':user_content}]}],'generationConfig':config}
-                    remaining=max(0.1,deadline-asyncio.get_running_loop().time())
-                    if attempt_idx==1 and len(models_to_try)>1:
-                        attempt_timeout=min(remaining,max(5.0,min(8.0,timeout_seconds*0.45)))
-                    elif attempt_idx<len(models_to_try):
-                        attempt_timeout=min(remaining,max(4.5,remaining*0.6))
-                    else:
-                        attempt_timeout=remaining
                     try:
-                        response=await client.post(f'https://generativelanguage.googleapis.com/v1beta/models/{active_model}:generateContent',
+                        resp=await client.post(f'https://generativelanguage.googleapis.com/v1beta/models/{active_model}:generateContent',
                             headers={'x-goog-api-key':key},json=payload,
                             timeout=httpx.Timeout(attempt_timeout,connect=min(5,attempt_timeout),write=min(5,attempt_timeout),pool=min(2,attempt_timeout)),
-                            extensions={'trace':timing.trace})
-                    except (httpx.TimeoutException,httpx.TransportError):
-                        if attempt_idx<len(models_to_try) and (deadline-asyncio.get_running_loop().time())>1.5:
-                            await asyncio.sleep(0.2)
+                            extensions={'trace':local_timing.trace})
+                        local_timing.values.update(http_status=resp.status_code,phase='decode')
+                        return active_model,local_timing,resp,None
+                    except (httpx.TimeoutException,httpx.TransportError,httpx.RequestError) as exc:
+                        return active_model,local_timing,None,exc
+
+                start_idx=0
+                if len(models_to_try)>=2 and hedge_delay>0 and (deadline-loop.time())>hedge_delay+1.5:
+                    remaining=max(0.1,deadline-loop.time())
+                    t1_timeout=min(remaining,max(5.0,min(8.0,timeout_seconds*0.55)))
+                    t1=asyncio.create_task(_invoke(models_to_try[0],t1_timeout))
+                    attempts=1
+                    pending={t1}
+                    try:
+                        done,pending=await asyncio.wait(pending,timeout=hedge_delay)
+                        if done:
+                            m1,tm1,resp1,exc1=t1.result()
+                            timing=tm1
+                            if exc1 is None and resp1.status_code==200:
+                                data=resp1.json()
+                                model=m1
+                            elif exc1 is None and resp1.status_code not in transient_statuses:
+                                raise EngineRequestError('provider_http_error',resp1.status_code)
+                            else:
+                                start_idx=1
+                                if (deadline-loop.time())>1.5:
+                                    await asyncio.sleep(0.05)
+                                else:
+                                    if exc1 is not None:raise exc1
+                                    raise EngineRequestError('provider_http_error',resp1.status_code)
+                        else:
+                            hedged=True
+                            attempts=2
+                            t2=asyncio.create_task(_invoke(models_to_try[1],max(0.5,deadline-loop.time())))
+                            pending.add(t2)
+                            last_resp=None
+                            last_exc=None
+                            while pending:
+                                done,pending=await asyncio.wait(pending,return_when=asyncio.FIRST_COMPLETED)
+                                for task in done:
+                                    m,tm,resp,exc=task.result()
+                                    timing=tm
+                                    if exc is None and resp.status_code==200:
+                                        if pending:
+                                            for p in pending:p.cancel()
+                                            await asyncio.gather(*pending,return_exceptions=True)
+                                            pending=set()
+                                        data=resp.json()
+                                        model=m
+                                        break
+                                    if resp is not None:last_resp=resp
+                                    if exc is not None:last_exc=exc
+                                if data is not None:
+                                    break
+                            if data is None:
+                                if len(models_to_try)>2 and (deadline-loop.time())>1.5:
+                                    start_idx=2
+                                    await asyncio.sleep(0.05)
+                                elif last_resp is not None:
+                                    raise EngineRequestError('provider_http_error',last_resp.status_code)
+                                elif last_exc is not None:
+                                    raise last_exc
+                    finally:
+                        if pending:
+                            for p in pending:p.cancel()
+                            await asyncio.gather(*pending,return_exceptions=True)
+
+                if data is None:
+                    for offset,active_model in enumerate(models_to_try[start_idx:]):
+                        attempt_idx=start_idx+offset+1
+                        attempts=max(attempts,attempt_idx)
+                        remaining=max(0.1,deadline-loop.time())
+                        if attempt_idx==1 and len(models_to_try)>1:
+                            attempt_timeout=min(remaining,max(5.0,min(8.0,timeout_seconds*0.45)))
+                        elif attempt_idx<len(models_to_try):
+                            attempt_timeout=min(remaining,max(4.5,remaining*0.6))
+                        else:
+                            attempt_timeout=remaining
+                        m,tm,resp,exc=await _invoke(active_model,attempt_timeout)
+                        timing=tm
+                        if exc is not None:
+                            if attempt_idx<len(models_to_try) and (deadline-loop.time())>1.5:
+                                await asyncio.sleep(0.05)
+                                continue
+                            raise exc
+                        if resp.status_code in transient_statuses and attempt_idx<len(models_to_try) and (deadline-loop.time())>1.5:
+                            await asyncio.sleep(0.05)
                             continue
-                        raise
-                    timing.values.update(http_status=response.status_code,phase='decode')
-                    if response.status_code in (404,500,502,503,504) and attempt_idx<len(models_to_try) and (deadline-asyncio.get_running_loop().time())>1.5:
-                        await asyncio.sleep(0.4)
-                        continue
-                    if response.status_code!=200:raise EngineRequestError('provider_http_error',response.status_code)
-                    data=response.json()
-                    model=active_model
-                    break
+                        if resp.status_code!=200:
+                            raise EngineRequestError('provider_http_error',resp.status_code)
+                        data=resp.json()
+                        model=m
+                        break
     except (httpx.TimeoutException,TimeoutError):raise EngineTimeout(timing.snapshot()) from None
     except httpx.RequestError:raise EngineRequestError('provider_transport_unavailable',diagnostic=timing.snapshot()) from None
     except EngineRequestError as exc:
@@ -246,4 +326,4 @@ async def call_gemini_json(system_prompt,user_content,schema=None,timeout_second
     return output,{'provider':'gemini','model':model,'prompt_tokens':usage.get('promptTokenCount',0),
         'completion_tokens':usage.get('candidatesTokenCount',0),'thinking_tokens':usage.get('thoughtsTokenCount',0),
         'cached_tokens':usage.get('cachedContentTokenCount',0),'total_tokens':usage.get('totalTokenCount',0),
-        'latency_ms':timing.snapshot()['elapsed_ms'],'transport':timing.snapshot(),'attempts':attempts}
+        'latency_ms':timing.snapshot()['elapsed_ms'],'transport':timing.snapshot(),'attempts':attempts,'hedged':hedged}

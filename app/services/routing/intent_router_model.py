@@ -269,10 +269,18 @@ def payload(message,context):
         response_format={'type':'json_schema','json_schema':{'name':'intent_route','strict':True,'schema':schema}})
 
 
+def gemini_routing_schema():
+    """Compact Gemini wire schema omitting optional null root keys; nested $defs stay strict."""
+    schema = routing_schema()
+    schema['required'] = ['intent']
+    return schema
+
+
 async def _classify_gemini(message, context, *, timeout_seconds=12):
     from app.ai.engine_manager import call_gemini_json
+    system_prompt = SYSTEM + '\nOmit null/empty root fields.'
     user_json = json.dumps({'product_capabilities':conversation_capabilities(),'context':_compact_context(context),'current_message':message},ensure_ascii=False)
-    content, usage = await call_gemini_json(SYSTEM, user_json, schema=routing_schema(), timeout_seconds=timeout_seconds)
+    content, usage = await call_gemini_json(system_prompt, user_json, schema=gemini_routing_schema(), timeout_seconds=timeout_seconds)
     return content, {'usage': usage}
 
 

@@ -77,6 +77,9 @@ services:
       - PHILIXA_MCP_READ_ENABLED=1
       - PHILIXA_STORE_PRODUCT_ID=9MXZSZ283BQQ
       - PHILIXA_STORE_RELEASE_APPROVED=1
+      - PHILIXA_GEMINI_MODEL=gemini-3.5-flash-lite
+      - PHILIXA_GEMINI_FALLBACK_MODEL=gemini-3.1-flash-lite
+      - PHILIXA_GEMINI_HEDGE_DELAY_SECONDS=2.8
     depends_on:
       db:
         condition: service_healthy
@@ -104,6 +107,9 @@ services:
       - PHILIXA_DATABASE_URL=postgresql+psycopg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB:-philixa}
       - PHILIXA_REDIS_URL=redis://redis:6379/0
       - PHILIXA_MINIO_URL=minio:9000
+      - PHILIXA_GEMINI_MODEL=gemini-3.5-flash-lite
+      - PHILIXA_GEMINI_FALLBACK_MODEL=gemini-3.1-flash-lite
+      - PHILIXA_GEMINI_HEDGE_DELAY_SECONDS=2.8
     depends_on:
       app:
         condition: service_started

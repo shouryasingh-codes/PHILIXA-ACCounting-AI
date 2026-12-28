@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 from typing import Literal, get_args
 from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -51,6 +52,97 @@ class WireRoute(BaseModel):
     @classmethod
     def _coerce_none_relation(cls, v):
         return 'standalone' if v is None else v
+
+
+_EXPLICIT_SALES_RE = re.compile(
+    r"\b(?:sale|sales|sold|sell|selling|bika|bike|biki|bikri|becha|bechi|beche|revenue|turnover|outward|customer|customers)\b|बिक्री|बेचा|बिका|ग्राहक",
+    re.I,
+)
+_EXPLICIT_PURCHASE_RE = re.compile(
+    r"\b(?:purchase|purchased|purchases|bought|buy|kharida|kharide|kharidi|khareed|spend|kharch|inward|supplier|suppliers|vendor|vendors)\b|खरीद",
+    re.I,
+)
+_SUPPLIER_RANK_CUE_RE = re.compile(
+    r"\b(?:top|best|highest|largest|biggest|maximum|max|most|sabse\s+(?:zyada|jada|zyaada|jyada|bada|bade))\b",
+    re.I,
+)
+_SUPPLIER_SUBJECT_RE = re.compile(
+    r"\b(?:supplier|suppliers|party|parties|vendor|vendors|creditor|creditors|kis\s+se|kisse)\b",
+    re.I,
+)
+_ITEM_BREAKDOWN_RE = re.compile(
+    r"\b(?:item[\s-]?wise|product[\s-]?wise|kaun\s*sa\s+item|kaun\s*se\s+items?|which\s+items?|kis\s+item|item\s+breakdown|item\s+list|stock\s+item|kaun\s*sa\s+stock)\b",
+    re.I,
+)
+
+
+def _is_supplier_ranking_question(message: str) -> bool:
+    return bool(
+        message
+        and _SUPPLIER_RANK_CUE_RE.search(message)
+        and _SUPPLIER_SUBJECT_RE.search(message)
+        and not _ITEM_BREAKDOWN_RE.search(message)
+    )
+
+
+def _normalize_analytics_boundaries(analytics: AnalyticsSpec, report_dates: list, message: str) -> AnalyticsSpec:
+    if not message or analytics.op != 'query':
+        return analytics
+    # B-02: Timeless GST/HSN item catalog questions belong in stock_balances, not sales_items.
+    if analytics.dataset == 'sales_items' and not report_dates and not analytics.having:
+        stock_valid_dims = {'item_name', 'parent_group', 'hsn_code', 'gst_rate', 'unit'}
+        stock_valid_filters = {'item_name', 'parent_group', 'hsn_code', 'gst_rate', 'unit', 'closing_qty'}
+        generic_sales_metrics = {'total_sales', 'total_amount', 'total_qty', 'voucher_count'}
+        has_tax_catalog_cue = (
+            any(f.field in ('gst_rate', 'hsn_code') for f in analytics.filters)
+            or any(d in ('gst_rate', 'hsn_code') for d in analytics.dimensions)
+        )
+        if (
+            has_tax_catalog_cue
+            and all(d in stock_valid_dims for d in analytics.dimensions)
+            and all(f.field in stock_valid_filters for f in analytics.filters)
+            and not analytics.parties
+            and not analytics.party_role
+            and set(analytics.metrics) <= generic_sales_metrics
+            and not _EXPLICIT_SALES_RE.search(message)
+            and not _EXPLICIT_PURCHASE_RE.search(message)
+        ):
+            dims = ['item_name']
+            for d in analytics.dimensions:
+                if d in stock_valid_dims:
+                    dims.append(d)
+            for f in analytics.filters:
+                if f.field in ('gst_rate', 'hsn_code'):
+                    dims.append(f.field)
+            dims = list(dict.fromkeys(dims))[:4]
+            return analytics.model_copy(update={
+                'dataset': 'stock_balances',
+                'metrics': ['closing_value', 'closing_qty'],
+                'dimensions': dims,
+                'order_by': 'closing_value',
+            })
+    # B-03: Supplier-ranking questions without item breakdown aggregate strictly by party_name.
+    if (
+        analytics.dataset == 'purchase_items'
+        and analytics.order_by in (None, 'total_spend', 'total_amount')
+        and analytics.order_dir != 'asc'
+        and 'item_name' in analytics.dimensions
+        and not analytics.parties
+        and not any(f.field == 'party_name' for f in analytics.filters)
+        and _is_supplier_ranking_question(message)
+    ):
+        has_item_filter = bool(analytics.items) or any(f.field == 'item_name' for f in analytics.filters)
+        if has_item_filter:
+            metrics = list(analytics.metrics) if analytics.metrics else ['total_spend', 'total_qty', 'voucher_count']
+        else:
+            metrics = [m for m in analytics.metrics if m != 'total_qty'] or ['total_spend', 'voucher_count']
+        return analytics.model_copy(update={
+            'dimensions': ['party_name'],
+            'metrics': metrics,
+            'order_by': 'total_spend',
+            'order_dir': 'desc',
+        })
+    return analytics
 
 
 def resolve(wire,context,message=''):
@@ -145,8 +237,12 @@ def resolve(wire,context,message=''):
         dump['report'] = None
         dump['detail_level'] = None
     ranking = question.ranking if (wire.intent == 'purchase_history_read' and question is not None) else None
+    if wire.intent == 'purchase_history_read' and ranking == 'top_spend' and dump.get('party_name') is None and _is_supplier_ranking_question(message):
+        ranking = 'top_supplier'
     if wire.intent != 'analytics_query':
         dump['analytics'] = None
+    elif wire.analytics is not None:
+        dump['analytics'] = _normalize_analytics_boundaries(wire.analytics, report_dates, message).model_dump()
     if wire.intent != 'document_question':
         dump['document_fields'] = []
     if wire.intent in ('analytics_query', 'report_read', 'stock_read', 'supplier_read', 'purchase_history_read'):
@@ -349,7 +445,7 @@ async def classify(message,context,route_id):
             content, data = await _classify_groq(message, context, route_id, settings)
         except groq_gateway.QuotaDeferred as exc:
             can_failover = (failover_enabled
-                and exc.reason in ('minute_quota', 'daily_quota', 'provider_unavailable', 'local_cap')
+                and exc.reason in ('minute_quota', 'daily_quota', 'provider_unavailable', 'local_cap', 'provider_uncertain', 'quota_ledger_unavailable')
                 and bool(getattr(settings, 'gemini_api_key', '')))
             if not can_failover:
                 setattr(exc, 'provider', 'groq')
@@ -366,13 +462,15 @@ async def classify(message,context,route_id):
                 raise exc from None
         except AIExtractionError as exc:
             status = getattr(exc.__cause__, 'code', None)
+            msg_low = str(exc).casefold()
+            is_transport = status is None and any(tok in msg_low for tok in ('timed out', 'timeout', 'request failed'))
             can_failover = (failover_enabled
-                and status in (400, 429, 500, 502, 503, 504)
+                and (status in (400, 429, 500, 502, 503, 504) or is_transport)
                 and bool(getattr(settings, 'gemini_api_key', '')))
             if not can_failover:
                 setattr(exc, 'provider', 'groq')
                 raise
-            f_reason = f'http_{status}' if status else 'provider_error'
+            f_reason = f'http_{status}' if status else ('timeout' if 'timed out' in msg_low or 'timeout' in msg_low else 'provider_error')
             try:
                 content, data = await _classify_gemini(message, context, timeout_seconds=12)
                 actual_provider = 'gemini'

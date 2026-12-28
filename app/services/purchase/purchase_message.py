@@ -34,7 +34,10 @@ def grounded(text,extracted):
         key=match[2] if match else item.path
         if (match and (int(match[1])>=100 or key not in LINE)) or (not match and key not in HEADERS and key not in {'expected_taxes.CGST','expected_taxes.SGST','expected_taxes.IGST','expected_taxes.UTGST'}):
             raise ValueError('Unsupported extracted field.')
-        if not item.quote or item.quote not in text:raise ValueError('Message evidence missing.')
+        norm_quote = ' '.join((item.quote or '').split()).casefold()
+        norm_text = ' '.join((text or '').split()).casefold()
+        if not norm_quote or norm_quote not in norm_text:
+            raise ValueError('Message evidence missing.')
         if key=='entry_date':
             if item.quote.casefold() in ('aaj','today'):
                 expected=datetime.now(ZoneInfo('Asia/Kolkata')).date()
@@ -50,7 +53,7 @@ def grounded(text,extracted):
             if key in {'discount_amount','discount_percent','invoice_discount'} and item.quote.strip().casefold().rstrip('.!') in {'no discount','discount nahi','discount nhi','बिना छूट'}:
                 numbers=['0']
             if Decimal(item.value) not in [Decimal(n.replace(',','')) for n in numbers]:raise ValueError('Numeric evidence mismatch.')
-        elif item.value.casefold() not in item.quote.casefold():raise ValueError('Extracted name/reference missing from source.')
+        elif ' '.join(item.value.split()).casefold() not in norm_quote:raise ValueError('Extracted name/reference missing from source.')
         result.append(item.model_dump())
     return result
 

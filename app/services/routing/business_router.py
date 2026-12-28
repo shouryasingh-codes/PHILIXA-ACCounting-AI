@@ -3,7 +3,9 @@ import copy
 import asyncio
 import hashlib
 import json
+import logging
 import os
+import re
 import secrets
 import time
 from datetime import timedelta
@@ -17,6 +19,13 @@ from app.models.agent_task import AgentTask,AgentRun
 from app.services.agent import task_agent_service as tasks
 from app.services.purchase import purchase_draft_service as drafts
 from app.services.routing.intent_router import VERSION,RouteDecision,fast_route,validate_evidence,first_step
+
+logger = logging.getLogger(__name__)
+
+_LEDGER_STATEMENT_CANDIDATE_RE = re.compile(
+    r'^\s*(.+?)\s+(?:ka|ke|ki|of|for)\s+(?:ledger\s+(?:statement|vouchers?|transactions?|entries|report|account|hisab)|statement|khata|ledger|vouchers?|account\s+statement)\b',
+    re.I,
+)
 
 LEGACY_READS={'supplier_list','supplier_read','customer_list','customer_read','task_list',
               'customer_history','portfolio_history','mcp_read'}
@@ -37,11 +46,11 @@ def clarification(message,code='clarification'):
             'issues':[{'code':code,'message':message}],'can_resume':False}
 
 
-async def context_for(db,principal,request):
+async def context_for(db,principal,request,conversation=None):
     from app.services.routing.business_conversation_service import scoped_conversation
-    conversation=None
     if request.conversation_id:
-        conversation=await scoped_conversation(db,principal,request.conversation_id)
+        if conversation is None or conversation.id!=request.conversation_id:
+            conversation=await scoped_conversation(db,principal,request.conversation_id)
         if request.conversation_revision is not None and conversation.revision!=request.conversation_revision:
             raise HTTPException(409,'Chat changed; reload before sending.')
     latest=None;last_read=None
@@ -126,13 +135,6 @@ async def context_for(db,principal,request):
     # Keep last_read aligned with the effective company_id if company resolved above after loop.
     if last_read and last_read.get('company_id')!=company_id:
         last_read=None
-    known_ledger_groups: list[str] = []
-    if company_id:
-        try:
-            from app.services.tally.semantic_query import get_known_ledger_groups_warehouse
-            known_ledger_groups = await get_known_ledger_groups_warehouse(principal.organization_id, company_id)
-        except Exception:
-            known_ledger_groups = []
     context={'conversation_id':conversation.id if conversation else None,
         'prior_route_id':latest.id if latest else None,
         'conversation_revision':conversation.revision if conversation else None,
@@ -150,8 +152,6 @@ async def context_for(db,principal,request):
             [{'role':'user','text':m[:1000]} for m in state.get('messages',[])[-3:]],
         'attachment_index':attachment_index,'attachment_index_complete':attachment_complete,
         'attachment_document_ids':attachment_documents}
-    if known_ledger_groups:
-        context['known_ledger_groups']=known_ledger_groups
 
     return context
 
@@ -232,7 +232,7 @@ async def assert_fresh(db,principal,request,context,check_task=True,*,lock_conve
         if draft.revision!=context['draft_revision']:raise HTTPException(409,'Draft changed during routing; reload.')
 
 
-async def _dispatch_report_read(db, principal, decision, context):
+async def _dispatch_report_read(db, principal, decision, context, message=''):
     from datetime import date as _date
     from app.services.tally.tally_mcp import CONTRACTS
     from app.services.tally.tally_mcp_service import read_report
@@ -263,7 +263,43 @@ async def _dispatch_report_read(db, principal, decision, context):
             mcp_arguments[target] = _date.fromisoformat(dates[src]).strftime('%d-%m-%Y')
     if 'asOf' in props and 'asOf' not in mcp_arguments and dates.get('to_date'):
         mcp_arguments['asOf'] = _date.fromisoformat(dates['to_date']).strftime('%d-%m-%Y')
-    if decision.party_name:
+    if decision.report == 'get_ledger_vouchers' and 'ledgerName' in props:
+        candidate = (decision.party_name or '').strip()
+        if not candidate and message:
+            m_cand = _LEDGER_STATEMENT_CANDIDATE_RE.match(message)
+            if m_cand:
+                candidate = m_cand.group(1).strip(' ,.:;-"\'')
+        if not candidate:
+            lr = context.get('last_read') or {}
+            lr_party = (lr.get('party_name') or '').strip()
+            if not lr_party:
+                sem_filters = (lr.get('semantic_query') or {}).get('filters') or []
+                party_vals = [
+                    str(f.get('value')).strip()
+                    for f in sem_filters
+                    if isinstance(f, dict) and f.get('field') == 'party_name' and f.get('op') == 'eq' and f.get('value')
+                ]
+                if len(party_vals) == 1:
+                    lr_party = party_vals[0]
+            if lr_party and (not message or lr_party.casefold() in message.casefold()):
+                candidate = lr_party
+        if candidate:
+            resolved_name = None
+            try:
+                from app.services.tally.semantic_query import resolve_ledger_fuzzy
+                f_res = await resolve_ledger_fuzzy(principal.organization_id, context['company_id'], candidate)
+                if f_res.get('matched') and f_res['matched'].get('name'):
+                    resolved_name = f_res['matched']['name']
+                elif f_res.get('ambiguous'):
+                    resolved_name = None
+                elif decision.party_name:
+                    resolved_name = decision.party_name
+            except Exception:
+                if decision.party_name:
+                    resolved_name = decision.party_name
+            if resolved_name:
+                mcp_arguments['ledgerName'] = resolved_name
+    elif decision.party_name:
         if 'ledgerName' in props:
             mcp_arguments['ledgerName'] = decision.party_name
         elif 'query' in props:
@@ -391,10 +427,35 @@ async def _dispatch_report_read(db, principal, decision, context):
             except Exception:
                 pass
 
+        if decision.report == 'get_profit_and_loss':
+            try:
+                from app.services.tally.semantic_query import get_receipt_note_summary_warehouse
+                from app.services.tally.supplier_purchase_read import _fmt_inr
+                rn = await get_receipt_note_summary_warehouse(
+                    principal.organization_id,
+                    context['company_id'],
+                    dates.get('from_date'),
+                    dates.get('to_date'),
+                )
+                if rn and int(rn.get('count') or 0) > 0:
+                    rn_note = (
+                        f"Warehouse shows {rn['count']} posted Receipt Note voucher(s) totaling "
+                        f"₹{_fmt_inr(Decimal(rn['total_amount']))} in this period — any unbilled "
+                        "Receipt Notes ('Purchase Bills to Come') appear in Trial Balance / Balance Sheet "
+                        "rather than $IsRevenue P&L ledgers."
+                    )
+                    existing_note = (view.get('note') or '').strip()
+                    if rn_note not in existing_note:
+                        view = {**view, 'note': f'{existing_note} {rn_note}'.strip()}
+                        result = {**result, 'mcp_report': view}
+            except Exception:
+                pass
+
         lines = []
         if item_sales_limitation:
             lines.append('Item-wise sales breakdown is Tally connector mein available nahi hai (`get_sales_register` sirf monthly overall sales totals deta hai; item ke naam aur sold quantity return nahi hote).')
-        lines.append(f"{view.get('title') or decision.report} — Company: {company_label} | Period: {period_str} | Source: Live Tally")
+        source_label = 'Source: Live Tally (cached)' if result.get('cache_hit') else 'Source: Live Tally'
+        lines.append(f"{view.get('title') or decision.report} — Company: {company_label} | Period: {period_str} | {source_label}")
         if rows and cols:
             preview_lines = []
             for row in rows[:20]:
@@ -406,6 +467,10 @@ async def _dispatch_report_read(db, principal, decision, context):
                 lines.extend(preview_lines)
             else:
                 lines.append('Selected period mein koi non-zero record nahi mila.')
+            for srow in (view.get('summary_rows') or []):
+                s_parts = [f"{c}: {v}" for c, v in zip(cols, srow) if str(v).strip() != '']
+                if s_parts:
+                    lines.append('- ' + ' | '.join(s_parts))
         else:
             lines.append('Selected period mein report mein koi record nahi mila.')
             if nearest_hint:
@@ -550,7 +615,7 @@ async def dispatch(db,principal,request,row,decision,context):
                 result = {**result, 'tally_choices': []}
             return {**result, 'status': 'completed', 'response_kind': 'domain_read', 'can_resume': False}
         if decision.intent=='report_read':
-            return await _dispatch_report_read(db, principal, decision, context)
+            return await _dispatch_report_read(db, principal, decision, context, message=request.text)
         from app.services.agent.task_agent_tools import registry
         tool=next(t for t in registry(db,principal,context['company_id'],{}) if t.name=='read_stock')
         arguments=tool.arguments.model_validate({'item_name':decision.item_name or '*'}).model_dump()
@@ -617,28 +682,35 @@ async def route(db,principal,request):
         try:tasks.TaskSelection.model_validate(request.selection)
         except ValueError:raise HTTPException(422,'Invalid selection reference.') from None
     started=time.monotonic()
+    db_ms=0; cache_ms=0; llm_ms=0; dispatch_ms=0
     data=request.model_dump(mode='json')
     digest=hashlib.sha256(json.dumps(data,sort_keys=True).encode()).hexdigest()
     # Replays are looked up before current revision validation: their own edit may
     # have advanced the task. Recheck ownership/permissions before returning data.
+    t_db=time.monotonic()
     existing=await db.scalar(select(BusinessRoute).where(BusinessRoute.organization_id==principal.organization_id,
         BusinessRoute.user_id==principal.user_id,BusinessRoute.request_id==request.request_id))
+    db_ms+=round((time.monotonic()-t_db)*1000)
     if existing:
         if existing.input_hash!=digest:raise HTTPException(409,'Request ID reused with changed message.')
         return await replay(db,principal,existing)
+    locked_conv=None
     if request.conversation_id:
         from app.services.routing.business_conversation_service import scoped_conversation
-        await scoped_conversation(db,principal,request.conversation_id,lock=True)
+        t_db=time.monotonic()
+        locked_conv=await scoped_conversation(db,principal,request.conversation_id,lock=True)
         active=await db.scalar(select(BusinessRoute).where(BusinessRoute.organization_id==principal.organization_id,
             BusinessRoute.user_id==principal.user_id,BusinessRoute.conversation_id==request.conversation_id,
             BusinessRoute.status.in_(['routing','classifying','dispatching'])).order_by(BusinessRoute.created_at.desc()).limit(1))
+        db_ms+=round((time.monotonic()-t_db)*1000)
         if active:
             if tasks.now()-active.updated_at<timedelta(seconds=30):
                 raise HTTPException(409,'Previous message is still routing; wait for its result.')
             # Never let another request overtake an uncertain domain dispatch.
             if active.status=='dispatching':raise HTTPException(409,'Previous dispatch needs status reconciliation.')
             active.status='failed';active.result=clarification('Pichhli routing interrupt hui. Koi task success assume nahi ki.','routing_interrupted')
-    context=await context_for(db,principal,request)
+    t_db=time.monotonic()
+    context=await context_for(db,principal,request,conversation=locked_conv)
     if (request.selection or request.context_refresh) and not context.get('can_continue'):
         raise HTTPException(409,'Open the saved task before selecting or refreshing.')
     stamp=tasks.now();ident=secrets.token_hex(16)
@@ -650,6 +722,7 @@ async def route(db,principal,request):
     await db.commit()
     row=await db.scalar(select(BusinessRoute).where(BusinessRoute.organization_id==principal.organization_id,
         BusinessRoute.user_id==principal.user_id,BusinessRoute.request_id==request.request_id))
+    db_ms+=round((time.monotonic()-t_db)*1000)
     if row.id!=ident:
         if row.input_hash!=digest:raise HTTPException(409,'Request ID conflict.')
         return await replay(db,principal,row)
@@ -670,12 +743,26 @@ async def route(db,principal,request):
         route_cache_hit=False
         if not decision:
             from app.services.routing.route_cache import get_cached_route
+            t_cache=time.monotonic()
             cached_decision=await get_cached_route(principal.organization_id,request,context)
+            cache_ms+=round((time.monotonic()-t_cache)*1000)
             if cached_decision is not None:
                 decision=cached_decision
                 route_cache_hit=True
                 row.telemetry={**row.telemetry,'route_cache_hit':True,'model_attempts':0}
             else:
+                # Defer warehouse group fetch strictly to LLM cache misses so fast_route
+                # and L1 route_cache hits skip the extra FORCE RLS round-trip.
+                if context.get('company_id') and 'known_ledger_groups' not in context:
+                    t_grp=time.monotonic()
+                    try:
+                        from app.services.tally.semantic_query import get_known_ledger_groups_warehouse
+                        known_grps=await get_known_ledger_groups_warehouse(principal.organization_id, context['company_id'])
+                        if known_grps:
+                            context['known_ledger_groups']=known_grps
+                    except Exception:
+                        pass
+                    db_ms+=round((time.monotonic()-t_grp)*1000)
                 # No database lock/transaction remains held during provider I/O.
                 from app.services.routing.intent_router_model import classify
                 from app.ai.engine_manager import get_active_engine,provider_scope
@@ -683,8 +770,12 @@ async def route(db,principal,request):
                     selected_provider=await get_active_engine()
                     row.telemetry={**row.telemetry,'provider':selected_provider}
                     with provider_scope(selected_provider):
+                        t_db=time.monotonic()
                         await reserve_model(db,row)
+                        db_ms+=round((time.monotonic()-t_db)*1000)
+                        t_llm=time.monotonic()
                         decision,usage=await classify(request.text,context,row.id)
+                        llm_ms+=round((time.monotonic()-t_llm)*1000)
                 actual_provider=(usage or {}).get('provider') or selected_provider
                 failover_from=(usage or {}).get('failover_from')
                 failover_reason=(usage or {}).get('failover_reason')
@@ -711,8 +802,11 @@ async def route(db,principal,request):
         else:validate_evidence(decision,request.text,context)
         if (not route_cache_hit) and row.telemetry.get('model_attempts'):
             from app.services.routing.route_cache import store_cached_route
+            t_cache=time.monotonic()
             await store_cached_route(principal.organization_id,request,context,decision)
+            cache_ms+=round((time.monotonic()-t_cache)*1000)
         is_read_only=decision.handler in ('domain_read','direct_reply','clarify')
+        t_db=time.monotonic()
         await assert_fresh(db,principal,request,context,check_task=(not is_read_only) and decision.handler=='domain_continuation',lock_conversation=not is_read_only)
         current_status=await db.scalar(select(BusinessRoute.status).where(BusinessRoute.id==row.id))
         if current_status not in ('routing','classifying'):raise HTTPException(409,'Routing request no longer current.')
@@ -722,7 +816,14 @@ async def route(db,principal,request):
             # Recheck after the commit boundary. Domain services own any mutation.
             await assert_fresh(db,principal,request,context,decision.handler=='domain_continuation')
         await db.commit()
+        db_ms+=round((time.monotonic()-t_db)*1000)
+        t_disp=time.monotonic()
         result=await dispatch(db,principal,request,row,decision,context)
+        dispatch_ms=round((time.monotonic()-t_disp)*1000)
+        sub_timing=result.get('timing') if isinstance(result,dict) else None
+        if isinstance(sub_timing,dict):
+            db_ms+=int(sub_timing.get('db_ms') or 0)
+            cache_ms+=int(sub_timing.get('cache_ms') or 0)
         dates={d.field:d.value for d in decision.report_dates}
         next_context_data={**row.context_data,'foreground_task_id':result.get('task_id') or context.get('task_id')}
         if decision.handler=='domain_read' and decision.intent in ('purchase_history_read','report_read','stock_read','supplier_read','analytics_query'):
@@ -854,8 +955,16 @@ async def route(db,principal,request):
         row.status='failed';row.result={**clarification(message,reason),'can_retry_routing':True}
         row.telemetry={**row.telemetry,'failure_type':type(exc).__name__}
     row.updated_at=tasks.now()
-    row.telemetry={**row.telemetry,'total_ms':round((time.monotonic()-started)*1000)}
+    route_ms=round((time.monotonic()-started)*1000)
+    row.telemetry={**row.telemetry,'total_ms':route_ms,'route_ms':route_ms,'db_ms':db_ms,'cache_ms':cache_ms,'llm_ms':llm_ms,'dispatch_ms':dispatch_ms}
     await db.commit()
+    logger.info(
+        'business_route_timing path=%s intent=%s route_ms=%d db_ms=%d cache_ms=%d llm_ms=%d dispatch_ms=%d cache_hit=%s',
+        row.telemetry.get('path','unknown'),
+        (row.decision or {}).get('intent','unknown'),
+        route_ms,db_ms,cache_ms,llm_ms,dispatch_ms,
+        bool(row.telemetry.get('route_cache_hit')),
+    )
     payload={**row.result,'route_id':row.id,'router_version':VERSION,'routing_mode':'full' if enabled() else 'conversation_guard'}
     return _attach_provider_telemetry(payload,row.telemetry)
 

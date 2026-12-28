@@ -290,7 +290,15 @@ async def helper_status(principal: CurrentPrincipal, db: AsyncSession = Depends(
             except (ValueError,TypeError):
                 pass
     public_diag=({k:v for k,v in diagnostics.items() if k not in ('companies','_credential_version') and not str(k).startswith('pending_')} if diagnostics else None)
+    dist=approved_distribution()
+    store_migration_optional=bool(
+        state=='live_available'
+        and diagnostics
+        and diagnostics.get('package_kind')=='legacy'
+        and dist.get('channel')=='store'
+    )
     return {'connection_state':state,'setup_complete':state=='live_available','diagnostics':public_diag,
+            'store_migration_optional':store_migration_optional,
             'diagnostics_stale':diag_stale,'diagnostics_age_seconds':diag_age_s,'grace_active':grace_active,
             'company_health':company_health,'diagnostics_update_required':bool(device and online and not diagnostics),
             'paired': bool(device), 'online': online, 'can_configure': principal.role in ('owner','admin'),
@@ -310,7 +318,7 @@ async def helper_status(principal: CurrentPrincipal, db: AsyncSession = Depends(
             'goods_receipt_capable':bool(device and online and protocol in ('11','12','13')),
             'alter_sync_capable':bool(device and online and protocol == '13'),
             'alter_sync_update_required':bool(device and protocol != '13'),
-            'distribution': approved_distribution(),
+            'distribution': dist,
             'installer_url': os.getenv('PHILIXA_CONNECT_INSTALLER_URL') or ('/api/v1/integrations/tally/helper/download?capability=multi_purchase' if device and protocol not in ('7','8','9','10','11','12','13') and installer_path('multi_purchase') else '/api/v1/integrations/tally/helper/download?capability=customer_ledger' if device and protocol not in ('6','7','8','9','10','11','12','13') and installer_path('customer_ledger') else '/api/v1/integrations/tally/helper/download' if installer_path() else None),
             'local_available': os.getenv('PHILIXA_TALLY_ALLOW_LOCAL_READS','0') == '1',
             'companies': [{'id': r.id, 'identity': r.identity, 'name': r.name, 'aliases': r.aliases, 'member_ids': r.member_ids if principal.role in ('owner','admin') else []} for r in rows]}

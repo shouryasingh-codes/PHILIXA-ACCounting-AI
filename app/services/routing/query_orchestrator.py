@@ -190,16 +190,27 @@ def _format_analytics_response(
     totals = exec_result["totals"]
     wm = exec_result["watermark"]
     mixed_unit = bool(exec_result.get("mixed_unit_split"))
+    total_rows = max(int(exec_result.get("total_rows", len(rows))), len(rows))
+    truncated = bool(exec_result.get("truncated")) or total_rows > len(rows)
+    aging_as_of = exec_result.get("aging_as_of") if query.dataset == "bills_outstanding" else None
     primary_m = query.order_by if (query.order_by in metrics) else metrics[0]
     period_str = f"{query.from_date} to {query.to_date}" if query.from_date and query.to_date else None
 
     resolutions = exec_result.get("entity_resolutions") or []
+    missing_groups = list(
+        dict.fromkeys([
+            *(exec_result.get("missing_groups") or []),
+            *(str(er["query"]) for er in resolutions if er.get("status") == "missing" and er.get("query")),
+        ])
+    )
     match_notes = [
         f'"{er["query"]}" -> "{er["matched"]}"'
         for er in resolutions
         if er.get("query") and er.get("matched") and str(er["query"]).casefold() != str(er["matched"]).casefold()
     ]
     match_prefix = f"Matched ({', '.join(match_notes)}): " if match_notes else ""
+    trunc_tag = f" (showing top {len(rows)} of {total_rows} — truncated)" if truncated else ""
+    aging_tag = f" · Aging as of {aging_as_of}" if aging_as_of else ""
 
     if not rows:
         is_neg_stock = (
@@ -211,7 +222,9 @@ def _format_analytics_response(
             and any(h.field == "voucher_count" and h.op in ("gt", "gte") and Decimal(h.value) >= 1 for h in query.having)
             and any(f.field == "reference_no" and f.op == "is_not_null" for f in query.filters)
         )
-        if is_neg_stock:
+        if missing_groups:
+            headline = f"**{company_name}** mein **{', '.join(missing_groups)}** group/ledger Tally mein nahi mila."
+        elif is_neg_stock:
             headline = f"**{company_name}** mein abhi koi negative stock item nahi hai (sabhi synced items ka closing stock >= 0 hai)."
         elif is_dup_check:
             headline = f"**{company_name}** mein koi duplicate invoice/reference number nahi mila."
@@ -265,23 +278,33 @@ def _format_analytics_response(
             elif primary_m == "avg_rate" and top.get("unit"):
                 top_val = f"{top_val} / {top['unit']}"
             extra = ""
-            if len(rows) > 1 and primary_m in totals and primary_m not in QTY_METRICS:
-                extra = f" · Total ({len(rows)} rows): **{_format_cell(primary_m, totals[primary_m], True)}**"
+            if (len(rows) > 1 or truncated) and primary_m in totals and primary_m not in QTY_METRICS:
+                extra = f" · Total ({total_rows} rows): **{_format_cell(primary_m, totals[primary_m], True)}**{trunc_tag}"
             elif mixed_unit and primary_m in QTY_METRICS:
-                extra = " · Alag-alag units ko alag rakha gaya hai (unit-wise breakdown neeche hai)"
+                extra = f" · Alag-alag units ko alag rakha gaya hai (unit-wise breakdown neeche hai){trunc_tag}"
+            elif truncated:
+                extra = trunc_tag
             period_tag = f" ({period_str})" if period_str else ""
-            if len(rows) == 1 and (primary_m == "avg_rate" or any(f.field == label_dim for f in query.filters)):
-                headline = f"**{company_name}**{period_tag} — {match_prefix}**{top_label}** ({_METRIC_LABELS.get(primary_m, primary_m)}): **{top_val}**."
+            if len(rows) == 1 and not truncated and (primary_m == "avg_rate" or any(f.field == label_dim for f in query.filters)):
+                headline = f"**{company_name}**{period_tag} — {match_prefix}**{top_label}** ({_METRIC_LABELS.get(primary_m, primary_m)}): **{top_val}**{aging_tag}."
             elif query.dataset == "bills_outstanding" and query.order_by == "overdue_days":
                 ov_days = top.get("overdue_days")
-                ov_days_txt = f"{ov_days} days · " if ov_days not in (None, "") else ""
-                amt_val = _format_cell("total_amount", top.get("total_amount"), True) if "total_amount" in top else top_val
-                amt_tot = f" · Total ({len(rows)} rows): **{_format_cell('total_amount', totals['total_amount'], True)}**" if len(rows) > 1 and "total_amount" in totals else ""
-                headline = f"**{company_name}**{period_tag} — {match_prefix}Oldest overdue: **{top_label}** ({ov_days_txt}**{amt_val}**){amt_tot}."
+                ov_unit = "day" if str(ov_days) == "1" else "days"
+                ov_days_txt = f"{ov_days} {ov_unit} · " if ov_days not in (None, "") else ""
+                amt_key = "total_amount" if "total_amount" in top else ("overdue_amount" if "overdue_amount" in top else primary_m)
+                amt_val = _format_cell(amt_key, top.get(amt_key), True)
+                tot_key = "total_amount" if "total_amount" in totals else ("overdue_amount" if "overdue_amount" in totals else (primary_m if primary_m in totals else None))
+                if (len(rows) > 1 or truncated) and tot_key and tot_key not in QTY_METRICS:
+                    amt_tot = f" · Total ({total_rows} rows): **{_format_cell(tot_key, totals[tot_key], True)}**{trunc_tag}"
+                else:
+                    amt_tot = trunc_tag
+                headline = f"**{company_name}**{period_tag} — {match_prefix}Oldest overdue: **{top_label}** ({ov_days_txt}**{amt_val}**){amt_tot}{aging_tag}."
             elif query.dataset == "bills_outstanding" and query.order_by in ("overdue_amount", "total_amount"):
-                headline = f"**{company_name}**{period_tag} — {match_prefix}Largest overdue: **{top_label}** (**{top_val}**){extra}."
+                headline = f"**{company_name}**{period_tag} — {match_prefix}Largest overdue: **{top_label}** (**{top_val}**){extra}{aging_tag}."
             else:
-                headline = f"**{company_name}**{period_tag} — {match_prefix}Top **{top_label}**: **{top_val}**{extra}."
+                headline = f"**{company_name}**{period_tag} — {match_prefix}Top **{top_label}**: **{top_val}**{extra}{aging_tag}."
+    if rows and missing_groups:
+        headline = f"{headline} (Note: {', '.join(missing_groups)} group/ledger Tally mein nahi mila.)"
 
     excl_gst_metrics = {"total_spend", "total_sales", "total_amount", "avg_rate"}
     is_excl_gst_ds = query.dataset in ("purchase_items", "sales_items")
@@ -299,16 +322,31 @@ def _format_analytics_response(
         ]
 
     note_parts: list[str] = []
+    if missing_groups:
+        note_parts.append(f"{', '.join(missing_groups)} group/ledger Tally mein nahi mila.")
     if match_notes:
         note_parts.append("Matched masters: " + ", ".join(match_notes) + ".")
+    if truncated:
+        note_parts.append(
+            f"Showing {len(rows)} of {total_rows} matching rows (truncated to top {len(rows)}). "
+            f"Full-set totals reflect all {total_rows} rows."
+        )
     if mixed_unit:
         note_parts.append("Alag units (e.g. bags vs Nos) ko kabhi mix/add nahi kiya gaya.")
     if any(r.get("gst_rate") is None for r in rows) and "gst_rate" in dims:
         note_parts.append("'N/A' un items ke liye hai jinki Tally master mein item-level GST rate set nahi thi.")
     if is_excl_gst_ds:
         note_parts.append("Amounts taxable value (excl. GST) hain; GST-inclusive invoice/party totals ke liye Vouchers ya Ledger Balance dekhein.")
+    if aging_as_of:
+        note_parts.append(
+            f"Overdue aging calculated as of {aging_as_of} (IST); Tally Live Payables may age from Tally's last voucher date."
+        )
     if query.dataset == "bills_outstanding" and exec_result.get("has_assumed_due_date"):
         note_parts.append("Jahan Tally mein credit period (due date) blank tha, wahan voucher date ko On-Demand due date mana gaya hai.")
+
+    display_period = period_str
+    if aging_as_of:
+        display_period = f"{period_str} · Aging as of {aging_as_of} (IST)" if period_str else f"As of {aging_as_of} (IST)"
 
     title = _DATASET_TITLES.get(query.dataset, "Tally Analytics")
     if is_excl_gst_ds:
@@ -319,12 +357,15 @@ def _format_analytics_response(
         "dataset": query.dataset,
         "columns": headers,
         "rows": table_rows,
-        "total_rows": len(table_rows),
+        "total_rows": total_rows,
+        "truncated": truncated,
         "synced_at": wm.get("last_synced_at"),
         "alter_id": wm.get("last_voucher_alter_id"),
-        "period": period_str,
+        "period": display_period,
         "note": " ".join(note_parts) if note_parts else None,
     }
+    if aging_as_of:
+        report_payload["as_of"] = aging_as_of
     return headline, report_payload
 
 
@@ -447,6 +488,9 @@ def compile_analytics_spec(
     elif dataset == "stock_balances":
         if any(d in ("hsn_code", "gst_rate") for d in dimensions) and "item_name" not in dimensions and len(dimensions) < 4:
             dimensions = ["item_name", *dimensions]
+        elif not dimensions and any(f.field in ("gst_rate", "hsn_code", "parent_group") for f in new_filters):
+            extra_dims = [f.field for f in new_filters if f.field in ("gst_rate", "hsn_code")]
+            dimensions = list(dict.fromkeys(["item_name", *extra_dims]))[:4]
     filters = new_filters
     order_by = spec.order_by if (spec.order_by in set(metrics) | set(dimensions)) else metrics[0]
     order_dir = spec.order_dir or "desc"
@@ -669,4 +713,5 @@ async def run_analytics_query(
         "status": "completed",
         "response_kind": "domain_read",
         "can_resume": False,
+        **({"timing": exec_result["timing"]} if exec_result.get("timing") else {}),
     }

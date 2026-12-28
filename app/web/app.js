@@ -232,8 +232,32 @@ const els = {
 };
 
 // --- Single-Flight Refresh Queue ---
+const AUTH_REFRESH_KEY = "philixa:auth:refreshed_at";
 let isRefreshing = false;
 let refreshQueue = [];
+
+function getLastRefreshTime() {
+  try {
+    return Number(localStorage.getItem(AUTH_REFRESH_KEY) || "0") || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function setLastRefreshTime(ts) {
+  try {
+    localStorage.setItem(AUTH_REFRESH_KEY, String(ts));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+async function withRefreshLock(fn) {
+  if (typeof navigator !== "undefined" && navigator.locks && typeof navigator.locks.request === "function") {
+    return navigator.locks.request("philixa:auth:refresh", fn);
+  }
+  return fn();
+}
 
 function processRefreshQueue(error = null) {
   refreshQueue.forEach(({ resolve, reject, retryFn }) => {
@@ -340,7 +364,14 @@ async function fetchWithAuth(url, options = {}) {
 
     isRefreshing = true;
 
-    try {
+    return withRefreshLock(async () => {
+      if (Date.now() - getLastRefreshTime() < 5000) {
+        authState.csrfToken = getCsrfToken();
+        isRefreshing = false;
+        processRefreshQueue(null);
+        return fetchWithAuth(url, { ...options, _retry: true });
+      }
+
       const postRefresh = async (csrfVal) => {
         const refreshHeaders = new Headers({ "Content-Type": "application/json" });
         if (csrfVal) refreshHeaders.set("X-CSRF-Token", csrfVal);
@@ -351,39 +382,55 @@ async function fetchWithAuth(url, options = {}) {
         });
       };
 
-      const initialCsrf = getCsrfToken();
-      let refreshRes = await postRefresh(initialCsrf);
-      if (refreshRes.status === 403) {
-        const errPayload = await refreshRes.clone().json().catch(() => ({}));
-        const detail = typeof errPayload?.detail === "string" ? errPayload.detail : "";
-        if (/csrf/i.test(detail)) {
-          const nextCsrf = await ensureFreshCsrfToken(initialCsrf);
-          if (nextCsrf) {
-            refreshRes = await postRefresh(nextCsrf);
+      let refreshRes;
+      try {
+        const initialCsrf = getCsrfToken();
+        refreshRes = await postRefresh(initialCsrf);
+        if (refreshRes.status === 403) {
+          const errPayload = await refreshRes.clone().json().catch(() => ({}));
+          const detail = typeof errPayload?.detail === "string" ? errPayload.detail : "";
+          if (/csrf/i.test(detail)) {
+            const nextCsrf = await ensureFreshCsrfToken(initialCsrf);
+            if (nextCsrf) {
+              refreshRes = await postRefresh(nextCsrf);
+            }
           }
         }
+      } catch (networkErr) {
+        isRefreshing = false;
+        processRefreshQueue(networkErr);
+        throw networkErr;
+      }
+
+      if (refreshRes.status === 401 || refreshRes.status === 403) {
+        const authErr = new Error("Session expired. Please log in again.");
+        authErr.status = refreshRes.status;
+        isRefreshing = false;
+        processRefreshQueue(authErr);
+        handleSessionExpired();
+        throw authErr;
       }
 
       if (!refreshRes.ok) {
-        throw new Error(`Refresh returned status ${refreshRes.status}`);
+        const transientErr = new Error(`Temporary auth service error (${refreshRes.status})`);
+        transientErr.status = refreshRes.status;
+        isRefreshing = false;
+        processRefreshQueue(transientErr);
+        throw transientErr;
       }
 
-      const refreshData = await refreshRes.json();
+      const refreshData = await refreshRes.json().catch(() => ({}));
       if (refreshData.csrf_token) {
         authState.csrfToken = refreshData.csrf_token;
       }
+      setLastRefreshTime(Date.now());
 
       isRefreshing = false;
       processRefreshQueue(null);
 
       // Replay original request
       return fetchWithAuth(url, { ...options, _retry: true });
-    } catch (refreshErr) {
-      isRefreshing = false;
-      processRefreshQueue(refreshErr);
-      handleSessionExpired();
-      throw new Error("Session expired. Please log in again.");
-    }
+    });
   }
 
   return response;
@@ -523,6 +570,7 @@ function showAuthOverlay(viewName) {
     els.viewLogin?.classList.remove("hidden");
     if (els.authTitle) els.authTitle.textContent = "Sign in to Philixa";
     if (els.authSubtitle) els.authSubtitle.textContent = "AI Copilot for Banking Relationship Managers";
+    if (typeof initGoogleSignIn === "function") initGoogleSignIn();
   } else if (viewName === "register") {
     els.viewRegister?.classList.remove("hidden");
     if (els.authTitle) els.authTitle.textContent = "Create your Workspace";
@@ -552,6 +600,7 @@ function hideAuthOverlay() {
 }
 
 function handleSessionExpired() {
+  try { localStorage.removeItem(AUTH_REFRESH_KEY); } catch {}
   localStorage.setItem("p6_logged_in", "false");
   document.documentElement.classList.add("not-logged-in");
   authState.status = "unauthenticated";
@@ -3196,7 +3245,8 @@ async function bootstrapApp() {
       if (viewAudio) viewAudio.style.display = 'none';
     }
   } catch (e) {
-    console.error("Failed to load app config:", e);
+    const isOffline = (typeof navigator !== "undefined" && navigator.onLine === false) || /^Failed to fetch|NetworkError|Load failed/i.test(e?.message || "");
+    if (!isOffline) console.error("Failed to load app config:", e);
   }
 }
 
@@ -3205,6 +3255,51 @@ if (document.readyState === 'loading') {
 } else {
   bootstrapApp();
 }
+
+// --- Guarded Google GSI Init ---
+let gsiLoadListenerAttached = false;
+function initGoogleSignIn() {
+  const container = document.getElementById("googleSignInContainer");
+  if (!container) return false;
+  if (els.authModal?.classList?.contains("hidden")) return false;
+  if (container.dataset?.gsiRendered === "1") return true;
+  const clientId = container.dataset?.clientId;
+  if (!clientId) return false;
+  const gsi = window.google?.accounts?.id;
+  if (gsi && typeof gsi.initialize === "function" && typeof gsi.renderButton === "function") {
+    try {
+      gsi.initialize({
+        client_id: clientId,
+        context: "signin",
+        ux_mode: "popup",
+        callback: handleGoogleCredentialResponse,
+        auto_prompt: false,
+      });
+      gsi.renderButton(container, {
+        type: "standard",
+        shape: "rectangular",
+        theme: "outline",
+        text: "signin_with",
+        size: "large",
+        logo_alignment: "left",
+      });
+      if (container.dataset) container.dataset.gsiRendered = "1";
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+  if (!gsiLoadListenerAttached) {
+    const scriptEl = document.querySelector?.('script[src*="accounts.google.com/gsi/client"]');
+    if (scriptEl && typeof scriptEl.addEventListener === "function") {
+      gsiLoadListenerAttached = true;
+      scriptEl.addEventListener("load", () => { initGoogleSignIn(); }, { once: true });
+      scriptEl.addEventListener("error", () => {}, { once: true });
+    }
+  }
+  return false;
+}
+// --- End Guarded Google GSI Init ---
 
 // Handle Google SSO
 async function handleGoogleCredentialResponse(response) {

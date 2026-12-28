@@ -16,7 +16,7 @@
   const docDownload=document.getElementById('billDraftDocDownload');
   const reviewBanner=document.getElementById('billDraftExtractionReview');
 
-  let selected=null, scope=null, generation=0, busy=false;
+  let selected=null, scope=null, generation=0, busy=false, loadedSnapshot=null;
   const receiptPanel=document.getElementById('billReceiptLink');
   let receiptChoices=[];
   receiptPanel?.addEventListener('toggle',async()=>{
@@ -199,35 +199,81 @@
     return rounded;
   }
 
+  function syncDirty(){
+    if(form.dataset)form.dataset.dirty=(loadedSnapshot!==null&&JSON.stringify(contentNow())!==loadedSnapshot)?'true':'false';
+  }
   const money=n=>(n/100n).toString()+'.'+(n%100n).toString().padStart(2,'0');
   function updateTotals(){
-    let gross=0n,discount=0n,complete=true;
+    let gross=0n,discount=0n,complete=true,allLinesHaveRate=true,expectedTaxSum=0n;
+    const rateWarnings=[];
     const amountInput=value=>value?cents('1',value):0n;
-    for(const row of lineRows){
+    const roundPercent=n=>{let q=n/100n,r=n%100n;return q+(r>50n||(r===50n&&q%2n)?1n:0n);};
+    const clearTaxWarning=()=>{
+      totalOutput.classList?.toggle?.('tax-warning',false);
+      if(totalOutput.dataset)totalOutput.dataset.taxWarning='false';
+    };
+    for(const [idx,row] of lineRows.entries()){
       const amount=cents(row.inputs.quantity.value,row.inputs.rate.value);
       const fixed=amountInput(row.inputs.discount_amount.value);
       const percent=row.inputs.discount_percent.value;
       const percentAmount=amount===null?null:percent?cents(money(amount),percent):0n;
-      const roundPercent=n=>{let q=n/100n,r=n%100n;return q+(r>50n||(r===50n&&q%2n)?1n:0n);};
       const off=percentAmount===null||fixed===null?null:fixed+roundPercent(percentAmount);
       if(amount===null||off===null||off>amount||(percent&&row.inputs.discount_amount.value)){complete=false;row.amount.textContent='Amount pending · check quantity/rate/discount';continue;}
+      const lineNet=amount-off;
       gross+=amount;discount+=off;
-      row.amount.textContent='Before tax: ₹'+money(amount-off)+(off?' · Discount: ₹'+money(off):'');
+      const gstRateStr=row.inputs.gst_rate?.value?.trim()||'';
+      if(gstRateStr){
+        const rateNum=Number(gstRateStr);
+        if(!/^\d+(\.\d{1,2})?$/.test(gstRateStr)||!Number.isFinite(rateNum)||rateNum<0||rateNum>28){
+          rateWarnings.push('Invalid GST rate ('+gstRateStr+'%) on item '+(idx+1));
+          allLinesHaveRate=false;
+        }else{
+          const lineTaxRaw=cents(money(lineNet),gstRateStr);
+          if(lineTaxRaw===null)allLinesHaveRate=false;
+          else expectedTaxSum+=roundPercent(lineTaxRaw);
+        }
+      }else{
+        allLinesHaveRate=false;
+      }
+      row.amount.textContent='Before tax: ₹'+money(lineNet)+(off?' · Discount: ₹'+money(off):'');
     }
-    if(!complete){totalOutput.textContent='Total pending · check quantity/rate/discount';return;}
-    if(!taxTreatment?.value){totalOutput.textContent='Total: ₹'+money(gross)+' (non-GST)';return;}
+    if(!complete){clearTaxWarning();totalOutput.textContent='Total pending · check quantity/rate/discount';return;}
+    if(!taxTreatment?.value){clearTaxWarning();totalOutput.textContent='Total: ₹'+money(gross)+' (non-GST)';return;}
     if(chatSimple&&(!taxHeads.some(h=>Boolean(expectedTaxInputs[h]?.value))||!form.elements.namedItem('invoice_total')?.value)){
-      totalOutput.textContent='Before-tax amount ₹'+money(gross-discount)+' · GST aur final bill total abhi pending';return;
+      clearTaxWarning();totalOutput.textContent='Before-tax amount ₹'+money(gross-discount)+' · GST aur final bill total abhi pending';return;
     }
     const header=amountInput(form.elements.namedItem('invoice_discount')?.value||'');
     const taxes=taxHeads.map(h=>amountInput(expectedTaxInputs[h]?.value||''));
     const rawRound=form.elements.namedItem('round_off')?.value||'0';
     const rounding=amountInput(rawRound.replace(/^[-+]/,''));
-    if(header===null||rounding===null||taxes.some(x=>x===null)||discount+header>gross){totalOutput.textContent='Total pending · check discount/tax/round-off';return;}
+    if(header===null||rounding===null||taxes.some(x=>x===null)||discount+header>gross){clearTaxWarning();totalOutput.textContent='Total pending · check discount/tax/round-off';return;}
     discount+=header;
     const tax=taxes.reduce((sum,n)=>sum+n,0n),net=gross-discount,final=net+tax+(rawRound.startsWith('-')?-rounding:rounding);
-    if(final<0n){totalOutput.textContent='Invalid negative total';return;}
-    totalOutput.textContent='Subtotal ₹'+money(gross)+' · Discount ₹'+money(discount)+' · Taxable ₹'+money(net)+' · Tax from bill ₹'+money(tax)+' · Round-off '+(rawRound.startsWith('-')&&rounding?'-':'')+'₹'+money(rounding)+' · Total ₹'+money(final)+(selected?.status==='verified'?' (Tally verified)':' (master verification pending)');
+    if(final<0n){clearTaxWarning();totalOutput.textContent='Invalid negative total';return;}
+    const [cgst,sgst,igst,utgst]=taxes;
+    const taxWarnings=[...rateWarnings];
+    if((cgst>0n||sgst>0n)&&cgst!==sgst){
+      taxWarnings.push('CGST (₹'+money(cgst)+') != SGST (₹'+money(sgst)+')');
+    }
+    if(igst>0n&&(cgst>0n||sgst>0n||utgst>0n)){
+      taxWarnings.push('IGST cannot be combined with CGST/SGST/UTGST');
+    }
+    if(allLinesHaveRate&&lineRows.length>0&&header===0n&&!rateWarnings.length){
+      const taxDiff=expectedTaxSum>tax?expectedTaxSum-tax:tax-expectedTaxSum;
+      if(taxDiff>1n){
+        taxWarnings.push('Tax mismatch: expected ₹'+money(expectedTaxSum)+' from GST rate vs ₹'+money(tax)+' entered');
+      }
+    }
+    const rawInvTotal=form.elements.namedItem('invoice_total')?.value?.trim()||'';
+    if(rawInvTotal){
+      const invTotal=amountInput(rawInvTotal);
+      if(invTotal===null)taxWarnings.push('Invalid invoice total');
+      else if(invTotal!==final)taxWarnings.push('Total mismatch: computed ₹'+money(final)+' vs invoice total ₹'+money(invTotal));
+    }
+    const warnSuffix=taxWarnings.length?' · ⚠️ Tax warning: '+taxWarnings.join('; '):'';
+    totalOutput.classList?.toggle?.('tax-warning',taxWarnings.length>0);
+    if(totalOutput.dataset)totalOutput.dataset.taxWarning=taxWarnings.length?'true':'false';
+    totalOutput.textContent='Subtotal ₹'+money(gross)+' · Discount ₹'+money(discount)+' · Taxable ₹'+money(net)+' · Tax from bill ₹'+money(tax)+' · Round-off '+(rawRound.startsWith('-')&&rounding?'-':'')+'₹'+money(rounding)+' · Total ₹'+money(final)+(selected?.status==='verified'?' (Tally verified)':' (master verification pending)')+warnSuffix;
   }
 
   function renderLines(lines, lineEvidence=[]){
@@ -279,7 +325,7 @@
           });label.append(inspect);
           if(source.suggested_value){
             const use=document.createElement('button');use.type='button';use.textContent='Use Tally suggestion: '+source.suggested_value;
-            use.addEventListener('click',()=>{if(busy||selected&&!selected.editable)return;input.value=source.suggested_value;if(form.dataset)form.dataset.dirty='true';input.classList?.remove?.('input-unclear');updateTotals();message.textContent='Suggestion selected. Check original and save draft; no Tally posting.';});label.append(use);
+            use.addEventListener('click',()=>{if(busy||selected&&!selected.editable)return;input.value=source.suggested_value;syncDirty();input.classList?.remove?.('input-unclear');updateTotals();message.textContent='Suggestion selected. Check original and save draft; no Tally posting.';});label.append(use);
           }
         }
       }
@@ -300,7 +346,7 @@
       remove.addEventListener('click',()=>{
         if(busy||selected&&!selected.editable||lineRows.length===1)return;
         const values=contentNow().lines;values.splice(index,1);
-        renderLines(values);setBusy(false);
+        renderLines(values);syncDirty();setBusy(false);
       });
       if(ev?.item_name?.raw){
         const remember=document.createElement('button');remember.type='button';remember.textContent='Remember item correction for this company';
@@ -311,7 +357,7 @@
     updateTotals();
   }
 
-  for(const key of ['invoice_discount','round_off'])form.elements.namedItem(key)?.addEventListener('input',updateTotals);
+  for(const key of ['invoice_discount','round_off','invoice_total'])form.elements.namedItem(key)?.addEventListener('input',updateTotals);
 
   const scopeNow=()=>JSON.stringify(window.getBusinessChatScope?.()||null);
   const setBusy=value=>{
@@ -490,6 +536,8 @@
     resetDocPanel();
     reviewBanner.hidden=true;reviewBanner.replaceChildren();
     renderLines([{}]);
+    loadedSnapshot=JSON.stringify(contentNow());
+    if(form.dataset)form.dataset.dirty='false';
     company.disabled=false;
     keys.forEach(key=>{const el=form.elements.namedItem(key);if(el)el.disabled=false;});
     document.getElementById('billDraftSave').hidden=false;
@@ -523,6 +571,8 @@
     if(sourceTaxes)for(const line of lineRows)for(const label of line.taxLabels)label.hidden=false;
     paintChatSteps();
     renderExtractionBanner(row);
+    loadedSnapshot=JSON.stringify(contentNow());
+    if(form.dataset)form.dataset.dirty='false';
     document.getElementById('billDraftSave').hidden=!row.editable;
     document.getElementById('billDraftMakePreview').hidden=!row.editable;
     message.textContent='Revision '+row.revision+' · '+row.status;
@@ -624,7 +674,8 @@
       if(queueRows[next])openQueueBill(queueRows[next]);
     }
   });
-  form.addEventListener('input',()=>{if(form.dataset)form.dataset.dirty='true';});
+  form.addEventListener('input',syncDirty);
+  form.addEventListener('change',syncDirty);
   document.getElementById('billQueueValidate')?.addEventListener('click',async()=>{
     if(busy||!selected||!selected.editable)return;const stamp=generation;setBusy(true);
     try{
@@ -761,7 +812,7 @@
   document.getElementById('billDraftReload').addEventListener('click',()=>{if(!busy)load();});
   document.getElementById('billDraftAddLine').addEventListener('click',()=>{
     if(busy||selected&&!selected.editable||lineRows.length>=100)return;
-    renderLines([...contentNow().lines,{}]);setBusy(false);
+    renderLines([...contentNow().lines,{}]);syncDirty();setBusy(false);
   });
 
   form.addEventListener('submit',async event=>{

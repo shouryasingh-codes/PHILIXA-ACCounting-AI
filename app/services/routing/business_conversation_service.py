@@ -60,6 +60,18 @@ async def list_conversations(db,principal):
 async def create_conversation(db,principal,request):
     if request.organization_id!=principal.organization_id:raise HTTPException(409,'Workspace changed; reopen chat.')
     stamp=datetime.now(timezone.utc)
+    existing=await db.scalar(select(BusinessConversation).where(
+        BusinessConversation.organization_id==principal.organization_id,
+        BusinessConversation.user_id==principal.user_id,
+        BusinessConversation.deleted_at.is_(None),
+        BusinessConversation.revision==0,
+        BusinessConversation.title=='New chat',
+    ).order_by(BusinessConversation.updated_at.desc(),BusinessConversation.id.desc()).limit(1))
+    if existing is not None and not (existing.messages or []):
+        existing.session_id=principal.session_id
+        existing.updated_at=stamp
+        await db.commit()
+        return summary(existing)
     row=BusinessConversation(id=secrets.token_hex(16),organization_id=principal.organization_id,user_id=principal.user_id,
         title='New chat',messages=[],session_id=principal.session_id,revision=0,created_at=stamp,updated_at=stamp)
     db.add(row);await db.commit()

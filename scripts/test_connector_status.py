@@ -32,6 +32,14 @@ class StateTests(unittest.TestCase):
         d={'connector_version':'3.8.0','startup_configured':True,'tally_state':'available'}
         self.assertEqual(connection_state(True,True,d,[{'reachable':True,'stock_read_verified':True}]),'live_available')
 
+    def test_cl3_b11_connector_382_and_future_semver_live_available(self):
+        for ver in ('3.8.2', '3.9.0', '4.0.0'):
+            d={'connector_version':ver,'startup_configured':True,'tally_state':'available'}
+            self.assertEqual(connection_state(True,True,d,[{'reachable':True,'stock_read_verified':True}]),'live_available', ver)
+        for bad in ('3.0.9', '2.9.9', 'bad', '', None):
+            d={'connector_version':bad,'startup_configured':True,'tally_state':'available'}
+            self.assertEqual(connection_state(True,True,d,[{'reachable':True,'stock_read_verified':True}]),'update_required', repr(bad))
+
     def test_online_is_not_live(self):
         self.assertEqual(connection_state(True,True,None,[]),'update_required')
         d={'connector_version':'3.1.0','startup_configured':True,'tally_state':'closed'}

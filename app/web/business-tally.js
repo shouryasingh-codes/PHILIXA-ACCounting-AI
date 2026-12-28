@@ -42,7 +42,9 @@
       degradedPollCount=0;
     }
     top.lastChild.textContent=' '+(stateLabels[data.connection_state] || (data.online?'Connector online':'Connector offline'));
-    top.title='Connector connection and live Tally availability are checked separately.';
+    top.title=(nextState==='live_available'&&data.store_migration_optional)
+      ?'Connected (Legacy installer — Microsoft Store update optional).'
+      :'Connector connection and live Tally availability are checked separately.';
   }
   function syncSetupButtonLabel() {
     const setupButton=document.getElementById('tallyPurchaseSetup');
@@ -60,6 +62,7 @@
       live_available:'Setup complete. Live stock access verified; connection automatic rahega.',
       update_required:'Updated Tally Connector install karein. Existing pairing dobara karni zaroori nahi.'};
     readStatus.textContent=messages[data.connection_state] || 'Connection status unknown.';
+    if(data.connection_state==='live_available'&&data.store_migration_optional)readStatus.textContent+=' Connected (Legacy installer — Store update optional).';
     if(data.diagnostics && !data.diagnostics.startup_configured)readStatus.textContent+=data.diagnostics.package_kind==='msix'?' Automatic startup off hai; Windows Startup Apps mein status check karein.':' Automatic startup incomplete; installer dobara run karein.';
     const download=document.getElementById('tallyDownload');
     const storeUrl=data.distribution?.channel==='store'?data.distribution.url:null;
@@ -99,7 +102,12 @@
     }catch(error){
       if(id===generation){
         if(error?.status===401){authPollStopped=true;top.lastChild.textContent=' Sign in required';}
-        else top.lastChild.textContent=' Connection status unavailable';
+        else if(!dialog.open && lastBadgeState==='live_available' && ++degradedPollCount<DEGRADE_THRESHOLD){
+          top.lastChild.textContent=' '+stateLabels.live_available;
+          top.title='Last verified live at '+(lastVerifiedLiveAt || new Date().toLocaleTimeString());
+        }else{
+          top.lastChild.textContent=' Connection status unavailable';
+        }
       }
     }
     finally{pollBusy=false;}
@@ -194,8 +202,12 @@
   async function api(path,method='GET',body) {
     const response=await window.fetchWithAuth('/api/v1/integrations/tally'+path,{
       method,headers:{'Content-Type':'application/json'},...(body ? {body:JSON.stringify(body)} : {})});
-    const data=await response.json();
-    if(!response.ok) throw new Error(typeof data.detail==='string' ? data.detail : 'Tally request fail hui.');
+    const data=await response.json().catch(()=>({}));
+    if(!response.ok){
+      const err=new Error(typeof data.detail==='string' ? data.detail : 'Tally request fail hui.');
+      err.status=response.status;
+      throw err;
+    }
     return data;
   }
   function options(key,values,preferred) {
@@ -384,9 +396,13 @@
       if(isAnalytics){
         const syncedLabel=report.synced_at?new Date(report.synced_at).toLocaleString():'synced';
         const alterLabel=report.alter_id!=null?` · AlterID #${report.alter_id}`:'';
-        info.textContent=`${report.company} · Warehouse (${syncedLabel}${alterLabel}) · ${fmtRows(report.total_rows)}`;
+        const loadedCount=(report.rows||[]).length;
+        const trueTotalCount=Number.isFinite(Number(report.total_rows))&&Number(report.total_rows)>loadedCount?Number(report.total_rows):loadedCount;
+        const rowMeta=(Boolean(report.truncated)||trueTotalCount>loadedCount)?`Showing ${loadedCount} of ${fmtRows(trueTotalCount)} — truncated`:fmtRows(trueTotalCount);
+        info.textContent=`${report.company} · Warehouse (${syncedLabel}${alterLabel}) · ${rowMeta}`;
       }else{
-        info.textContent=`${report.company} · Live read ${new Date(report.read_at).toLocaleString()} · ${fmtRows(report.total_rows)}`;
+        const isCached=Boolean(data.cache_hit||report.cache_hit);
+        info.textContent=`${report.company} · Live read${isCached?' (cached)':''} ${new Date(report.read_at).toLocaleString()} · ${fmtRows(report.total_rows)}`;
       }
       panel.append(info);
       const titleEl=document.createElement('p');titleEl.className='business-report-title';titleEl.textContent=report.title;panel.append(titleEl);
@@ -399,12 +415,27 @@
         searchInput.setAttribute('aria-label',isAnalytics?'Search analytics report':'Search report');
         sb.append(searchInput);panel.append(sb);
       }
+      const allCols=report.columns||[];
+      const filteredIdx=allCols.map((c,i)=>[String(c||'').trim().toLowerCase(),i]).filter(([k])=>k!=='ref guid').map(([,i])=>i);
+      const visibleIdx=filteredIdx.length||!allCols.length?filteredIdx:allCols.map((_,i)=>i);
+      const isNumericCell=v=>/^(?:₹\s*-?[\d,]+(?:\.\d+)?(?:\s*(?:Dr|Cr))?(?:\s*\/\s*\S+)?|-?[\d,]+(?:\.\d+)?%?)$/.test(String(v??'').trim());
       const wrap=document.createElement('div');wrap.className='business-report-table-wrap';
       const table=document.createElement('table');table.className='business-report-table';
       const thead=document.createElement('thead');const trHead=document.createElement('tr');
-      (report.columns||[]).forEach(c=>{const th=document.createElement('th');th.textContent=isAnalytics?c:c.replaceAll('_',' ');th.scope='col';trHead.append(th);});
+      visibleIdx.forEach(idx=>{const c=allCols[idx];const th=document.createElement('th');th.textContent=isAnalytics?c:c.replaceAll('_',' ');th.scope='col';trHead.append(th);});
       thead.append(trHead);table.append(thead);
-      const body=document.createElement('tbody');table.append(body);wrap.append(table);panel.append(wrap);
+      const body=document.createElement('tbody');table.append(body);
+      const summaryRows=Array.isArray(report.summary_rows)?report.summary_rows:[];
+      if(summaryRows.length){
+        const tfoot=document.createElement('tfoot');
+        summaryRows.forEach(srow=>{
+          const tr=document.createElement('tr');
+          visibleIdx.forEach(idx=>{const val=srow[idx]??'';const td=document.createElement('td');td.textContent=val;if(isNumericCell(val))td.className='is-num';tr.append(td);});
+          tfoot.append(tr);
+        });
+        table.append(tfoot);
+      }
+      wrap.append(table);panel.append(wrap);
       if(report.note){const note=document.createElement('p');note.className='business-report-note';note.textContent=report.note;panel.append(note);}
       const foot=document.createElement('div');foot.className='business-report-foot';
       const count=document.createElement('p');count.className='business-report-count';foot.append(count);
@@ -412,17 +443,21 @@
         const rawQ=searchInput?searchInput.value:'';
         const q=rawQ.toLocaleLowerCase();
         const isFiltered=Boolean(rawQ.trim());
-        const total=(report.rows||[]).length;
+        const loaded=(report.rows||[]).length;
+        const trueTotal=Number.isFinite(Number(report.total_rows))&&Number(report.total_rows)>loaded?Number(report.total_rows):loaded;
+        const isTruncated=Boolean(report.truncated)||trueTotal>loaded;
         const matches=(report.rows||[]).filter(row=>!q||row.some(v=>String(v).toLocaleLowerCase().includes(q)));
         body.replaceChildren();
-        matches.slice(0,200).forEach(row=>{const tr=document.createElement('tr');row.forEach(v=>{const td=document.createElement('td');td.textContent=v;tr.append(td);});body.append(tr);});
+        matches.slice(0,200).forEach(row=>{const tr=document.createElement('tr');visibleIdx.forEach(idx=>{const val=row[idx]??'';const td=document.createElement('td');td.textContent=val;if(isNumericCell(val))td.className='is-num';tr.append(td);});body.append(tr);});
         const truncSuffix=(!isAnalytics&&report.truncated)?' Report limited to 2000 rows; choose a narrower date range.':'';
         if(matches.length===0){
           count.textContent=isFiltered?'No matching rows.':'No rows.';
         }else if(isFiltered){
-          count.textContent=`Showing ${Math.min(matches.length,200)} of ${fmtRows(matches.length)} matching (filtered from ${fmtRows(total)}).${truncSuffix}`;
+          count.textContent=`Showing ${Math.min(matches.length,200)} of ${fmtRows(matches.length)} matching (filtered from ${fmtRows(loaded)}${isTruncated?` of ${fmtRows(trueTotal)} — truncated`:''}).${truncSuffix}`;
+        }else if(isAnalytics&&isTruncated){
+          count.textContent=`Showing ${Math.min(loaded,200)} of ${fmtRows(trueTotal)} — truncated.`;
         }else{
-          count.textContent=`Showing ${Math.min(total,200)} of ${fmtRows(total)}.${truncSuffix}`;
+          count.textContent=`Showing ${Math.min(loaded,200)} of ${fmtRows(loaded)}.${truncSuffix}`;
         }
       };
       if(searchInput)searchInput.addEventListener('input',draw);
@@ -432,7 +467,7 @@
           ?[['Report',report.title],['Company',report.company],['Period',report.period||'All available'],['Synced',report.synced_at||''],['AlterID',report.alter_id??'']]
           :[['Report',report.title],['Company',report.company],['Date range',period],['Live read',report.read_at]];
         if(report.note)metadata.push(['Note',report.note]);
-        const csv=[...metadata,[],report.columns||[],...(report.rows||[])].map(row=>row.map(v=>'"'+String(v).replace(/^[=+@\-]/,"'$&").replaceAll('"','""')+'"').join(',')).join('\r\n');
+        const csv=[...metadata,[],allCols,...(report.rows||[]),...summaryRows].map(row=>row.map(v=>'"'+String(v).replace(/^[=+@\-]/,"'$&").replaceAll('"','""')+'"').join(',')).join('\r\n');
         const url=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));
         const a=document.createElement('a');a.href=url;a.download=(report.title||(isAnalytics?'analytics':'report')).replace(/[^a-z0-9]+/gi,'-')+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
       });
@@ -468,10 +503,11 @@
         coName.className='business-stock-co-name';
         coName.textContent=r.company||'Tally Company';
         titleWrap.append(coName);
-        if(r.data_source==='live'||r.data_source==='saved'){
+        if(r.data_source==='live'||r.data_source==='saved'||r.data_source==='warehouse_rls'){
           const pill=document.createElement('span');
-          pill.className='business-stock-pill '+(r.data_source==='saved'?'is-saved':'is-live');
-          pill.textContent=r.data_source==='saved'?'Saved snapshot':'Live Tally';
+          const pillCls=r.data_source==='warehouse_rls'?'is-warehouse':r.data_source==='saved'?'is-saved':'is-live';
+          pill.className='business-stock-pill '+pillCls;
+          pill.textContent=r.data_source==='warehouse_rls'?'Warehouse':r.data_source==='saved'?'Saved snapshot':'Live Tally';
           titleWrap.append(pill);
         }
         if(r.status==='all'&&r.items?.length){
@@ -483,10 +519,11 @@
         head.append(titleWrap);
         const metaWrap=document.createElement('div');
         metaWrap.className='business-stock-meta';
-        if(r.read_at||r.last_synced_at){
+        if(r.read_at||r.last_synced_at||r.synced_at){
           const ts=document.createElement('span');
           ts.className='business-stock-time';
-          ts.textContent=`${r.data_source==='saved'?'Last synced':'Live read'} · ${new Date(r.last_synced_at||r.read_at).toLocaleString()}`;
+          const tsLabel=r.data_source==='warehouse_rls'?'Warehouse synced':r.data_source==='saved'?'Last synced':'Live read';
+          ts.textContent=`${tsLabel} · ${new Date(r.synced_at||r.last_synced_at||r.read_at).toLocaleString()}`;
           metaWrap.append(ts);
         }
         if(r.data_source==='saved'&&r.company_id){
@@ -585,11 +622,14 @@
       if(hasList&&renderMessageText){
         const partial=results.some(r=>r.status==='unavailable'||r.status==='ambiguous');
         const hasSaved=results.some(r=>r.data_source==='saved');
+        const hasWarehouse=results.some(r=>r.data_source==='warehouse_rls');
         const summary=partial
           ?`Verified companies mein **${totalItems} stock items** mile — kuch companies verify nahi ho payin; details neeche hain:`
           :hasSaved
             ?`Aapke Tally mein **${totalItems} stock items** hain (last synced data ke saath) — neeche puri list dekh sakte hain:`
-            :`Aapke live Tally mein **${totalItems} stock items** mile — neeche closing stock ke saath puri list hai:`;
+            :hasWarehouse
+              ?`Aapke synced Tally warehouse mein **${totalItems} stock items** hain — neeche closing stock ke saath puri list hai:`
+              :`Aapke live Tally mein **${totalItems} stock items** mile — neeche closing stock ke saath puri list hai:`;
         renderMessageText(summary);
       }
     }

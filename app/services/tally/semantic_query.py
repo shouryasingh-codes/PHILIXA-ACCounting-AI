@@ -6,6 +6,7 @@ from decimal import Decimal
 import difflib
 import logging
 import re
+import time
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -559,6 +560,16 @@ def compile_semantic_query(
     if query.dataset == "bills_outstanding":
         select_parts.append("BOOL_OR(bm.has_assumed_due_date) AS _meta_has_assumed_due_date")
 
+    # Pre-LIMIT window metadata appended last so primary dim/met SELECT order stays unchanged.
+    select_parts.append("COUNT(*) OVER() AS _meta_total_rows")
+    for m in query.metrics:
+        if m != "avg_rate":
+            select_parts.append(f"SUM({spec['metrics'][m]}) OVER() AS _meta_sum_{m}")
+    if spec["supports_unit_split"] and "unit" in eff_dims and any(m in QTY_METRICS for m in query.metrics):
+        unit_expr = spec["dimensions"]["unit"]
+        select_parts.append(f"MIN({unit_expr}) OVER() AS _meta_min_unit")
+        select_parts.append(f"MAX({unit_expr}) OVER() AS _meta_max_unit")
+
     where_parts: list[str] = [spec["base_where"]]
     params: dict[str, Any] = {}
 
@@ -668,6 +679,23 @@ def compile_semantic_query(
             if tie_m in valid_order_aliases and tie_m != order_key:
                 order_clause += f", {valid_order_aliases[tie_m]} {order_dir} NULLS LAST"
                 break
+    elif order_key == "overdue_days":
+        tie_metric_added = False
+        for tie_m in ("overdue_amount", "total_amount"):
+            if tie_m in valid_order_aliases and tie_m != order_key:
+                order_clause += f", {valid_order_aliases[tie_m]} DESC NULLS LAST"
+                tie_metric_added = True
+                break
+        if not tie_metric_added:
+            order_clause += f", {spec['metrics']['overdue_amount']} DESC NULLS LAST"
+        for tie_d in ("party_name", "bill_ref"):
+            if tie_d in valid_order_aliases and tie_d != order_key:
+                order_clause += f", {valid_order_aliases[tie_d]} ASC NULLS LAST"
+    elif query.dataset == "bills_outstanding" and order_key in ("overdue_amount", "total_amount"):
+        for tie_d in ("overdue_days", "party_name", "bill_ref"):
+            if tie_d in valid_order_aliases and tie_d != order_key:
+                tie_dir = "DESC" if tie_d == "overdue_days" else "ASC"
+                order_clause += f", {valid_order_aliases[tie_d]} {tie_dir} NULLS LAST"
     sql_lines.append(order_clause)
     sql_lines.append("LIMIT :limit_n")
 
@@ -730,6 +758,37 @@ async def _resolve_one_entity(ro_db: AsyncSession, table_name: str, raw_term: st
     return None, [c[0] for c in scored[:5]]
 
 
+_GROUP_NOISE_TOKENS: frozenset[str] = frozenset(
+    {"account", "accounts", "ac", "group", "groups", "ledger", "ledgers"}
+)
+_COA_MUTUALLY_EXCLUSIVE_PAIRS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
+    (frozenset({"direct"}), frozenset({"indirect"})),
+    (
+        frozenset({"debtor", "debtors", "debetor", "debetors", "receivable", "receivables"}),
+        frozenset({"creditor", "creditors", "payable", "payables"}),
+    ),
+    (frozenset({"asset", "assets"}), frozenset({"liability", "liabilities"})),
+    (
+        frozenset({"income", "incomes", "sales", "sale"}),
+        frozenset({"expense", "expenses", "purchase", "purchases"}),
+    ),
+)
+_COA_BANK_CONFLICTS: frozenset[str] = frozenset(
+    {
+        "sales", "sale", "purchase", "purchases", "expense", "expenses",
+        "income", "incomes", "capital", "creditor", "creditors", "debtor",
+        "debtors", "cash", "duties", "taxes", "tax", "suspense", "loan",
+        "loans", "fixed", "stock", "investment", "investments", "od", "occ",
+    }
+)
+
+
+def _significant_group_tokens(raw: str) -> list[str]:
+    cleaned = re.sub(r"\ba\s*/\s*c\b", " ", raw.strip().casefold())
+    words = re.findall(r"[a-z0-9]+", cleaned)
+    return [w for w in words if w not in _GROUP_NOISE_TOKENS]
+
+
 def _score_group_match(raw_group: str, candidate: str) -> float:
     q = raw_group.strip().casefold()
     c = candidate.strip().casefold()
@@ -737,23 +796,41 @@ def _score_group_match(raw_group: str, candidate: str) -> float:
         return 0.0
     if q == c:
         return 1.0
-    q_words = re.findall(r"[a-z0-9]+", q)
-    c_words = re.findall(r"[a-z0-9]+", c)
-    if not q_words or not c_words:
+    q_sig = _significant_group_tokens(q)
+    c_sig = _significant_group_tokens(c)
+    if not q_sig or not c_sig:
         return 0.0
+    q_set = set(q_sig)
+    c_set = set(c_sig)
+    for left, right in _COA_MUTUALLY_EXCLUSIVE_PAIRS:
+        if (q_set & left and c_set & right and not (c_set & left)) or (
+            q_set & right and c_set & left and not (c_set & right)
+        ):
+            return 0.0
+    if "bank" in q_set:
+        conflicts = c_set & _COA_BANK_CONFLICTS
+        if conflicts and not (q_set & conflicts):
+            return 0.0
+    if "bank" in c_set:
+        conflicts = q_set & _COA_BANK_CONFLICTS
+        if conflicts and not (c_set & conflicts):
+            return 0.0
+    if q_sig == c_sig:
+        return 0.95
     # Word-by-word best score handles abbreviations like "fix asset" -> "fixed assets" and "debetor" -> "debtors".
     word_scores: list[float] = []
-    for qw in q_words:
+    for qw in q_sig:
         best_w = 0.0
-        for cw in c_words:
+        for cw in c_sig:
             if qw == cw or (len(qw) >= 3 and cw.startswith(qw)) or cw.rstrip("s") == qw.rstrip("s"):
                 best_w = max(best_w, 0.92)
             else:
                 best_w = max(best_w, difflib.SequenceMatcher(None, qw, cw).ratio())
         word_scores.append(best_w)
+    min_w = min(word_scores)
     avg_word = sum(word_scores) / len(word_scores)
-    whole = difflib.SequenceMatcher(None, q, c).ratio()
-    return max(whole, avg_word if len(q_words) == len(c_words) or min(word_scores) >= 0.72 else whole)
+    whole = difflib.SequenceMatcher(None, " ".join(q_sig), " ".join(c_sig)).ratio()
+    return max(whole, avg_word) if min_w >= 0.72 else min(min_w, whole)
 
 
 async def _resolve_ledger_group(ro_db: AsyncSession, raw_group: str) -> str | None:
@@ -801,7 +878,9 @@ async def resolve_entities(
         if flt.field in ("ledger_group", "parent_group") and query.dataset == "ledger_balances":
             if flt.op == "eq" and flt.value:
                 resolved_grp = await _resolve_ledger_group(ro_db, flt.value)
-                if resolved_grp and resolved_grp.casefold() != flt.value.strip().casefold():
+                if resolved_grp is None:
+                    resolutions.append({"field": flt.field, "query": flt.value, "status": "missing"})
+                elif resolved_grp.casefold() != flt.value.strip().casefold():
                     resolutions.append({"field": flt.field, "query": flt.value, "matched": resolved_grp})
                 updated_filters.append(flt.model_copy(update={"value": resolved_grp or flt.value}))
                 continue
@@ -809,7 +888,9 @@ async def resolve_entities(
                 resolved_grps: list[str] = []
                 for raw_v in flt.values:
                     resolved_grp = await _resolve_ledger_group(ro_db, raw_v)
-                    if resolved_grp and resolved_grp.casefold() != raw_v.strip().casefold():
+                    if resolved_grp is None:
+                        resolutions.append({"field": flt.field, "query": raw_v, "status": "missing"})
+                    elif resolved_grp.casefold() != raw_v.strip().casefold():
                         resolutions.append({"field": flt.field, "query": raw_v, "matched": resolved_grp})
                     resolved_grps.append(resolved_grp or raw_v)
                 updated_filters.append(flt.model_copy(update={"values": list(dict.fromkeys(resolved_grps))}))
@@ -856,6 +937,7 @@ async def execute_semantic_query(
     today_date: str | None = None,
 ) -> dict[str, Any]:
     """Execute a SemanticQuery cleanly inside philixa_analytics_ro FORCE RLS session."""
+    t_db = time.monotonic()
     async with analytics_session(organization_id, company_id) as ro_db:
         wm = await ro_db.scalar(select(TallySyncWatermark))
         if query.dataset in MASTER_DATASETS:
@@ -883,6 +965,7 @@ async def execute_semantic_query(
         sql, params, eff_dims, forced_unit = compile_semantic_query(resolved_query, today_date=today_date)
         result = await ro_db.execute(text(sql), params)
         raw_rows = result.mappings().all()
+    db_ms = round((time.monotonic() - t_db) * 1000)
 
     rows: list[dict[str, Any]] = []
     metric_totals: dict[str, Decimal] = {m: Decimal("0") for m in resolved_query.metrics if m not in ("avg_rate",)}
@@ -915,12 +998,42 @@ async def execute_semantic_query(
         rows.append(item)
 
     mixed_unit_split = len(units_seen) > 1
+    total_rows = len(rows)
+    if raw_rows:
+        first_raw = raw_rows[0]
+        if first_raw.get("_meta_total_rows") is not None:
+            total_rows = max(int(first_raw["_meta_total_rows"]), len(rows))
+        min_u = first_raw.get("_meta_min_unit")
+        max_u = first_raw.get("_meta_max_unit")
+        if min_u is not None and max_u is not None and str(min_u) != str(max_u):
+            mixed_unit_split = True
+
     safe_totals: dict[str, str] = {}
     for m, total_val in metric_totals.items():
         if m in QTY_METRICS and mixed_unit_split:
             # Never sum incompatible units like bags + Nos into one headline quantity.
             continue
-        safe_totals[m] = str(total_val)
+        meta_sum = raw_rows[0].get(f"_meta_sum_{m}") if raw_rows else None
+        if meta_sum is not None:
+            dec_total = Decimal(str(meta_sum))
+            if m in CURRENCY_METRICS:
+                dec_total = dec_total.quantize(Decimal("0.01"))
+            elif m in QTY_METRICS:
+                dec_total = dec_total.quantize(Decimal("0.0001"))
+            elif m == "voucher_count":
+                dec_total = Decimal(int(dec_total))
+            safe_totals[m] = str(dec_total)
+        else:
+            safe_totals[m] = str(total_val)
+
+    missing_groups = list(
+        dict.fromkeys(r["query"] for r in resolutions if r.get("status") == "missing" and r.get("query"))
+    )
+    aging_as_of = (
+        (date.fromisoformat(today_date) if today_date else datetime.now(IST).date()).isoformat()
+        if resolved_query.dataset == "bills_outstanding"
+        else None
+    )
 
     out_exec: dict[str, Any] = {
         "warehouse_ready": True,
@@ -930,6 +1043,8 @@ async def execute_semantic_query(
         "dimensions": eff_dims,
         "metrics": list(resolved_query.metrics),
         "rows": rows,
+        "total_rows": total_rows,
+        "truncated": total_rows > len(rows),
         "totals": safe_totals,
         "units": sorted(units_seen),
         "mixed_unit_split": mixed_unit_split,
@@ -940,8 +1055,12 @@ async def execute_semantic_query(
             "last_voucher_alter_id": wm.last_voucher_alter_id,
         },
     }
+    if missing_groups:
+        out_exec["missing_groups"] = missing_groups
     if resolved_query.dataset == "bills_outstanding":
         out_exec["has_assumed_due_date"] = has_assumed_due_date
+        out_exec["aging_as_of"] = aging_as_of
+    out_exec["timing"] = {"db_ms": db_ms}
     return out_exec
 
 
@@ -1055,4 +1174,41 @@ async def get_nearest_voucher_dates(
             "inactive_on_day": int(row[0] or 0),
             "prev_date": row[1].isoformat() if row[1] else None,
             "next_date": row[2].isoformat() if row[2] else None,
+        }
+
+
+async def get_receipt_note_summary_warehouse(
+    organization_id: str,
+    company_id: str,
+    from_date: str | None = None,
+    to_date: str | None = None,
+) -> dict[str, Any] | None:
+    """Return count and gross value of posted Receipt Notes under FORCE RLS for P&L disclosure."""
+    async with analytics_session(organization_id, company_id) as ro_db:
+        wm = await ro_db.scalar(select(TallySyncWatermark))
+        if wm is None or wm.last_synced_at is None:
+            return None
+        clauses = [
+            "is_deleted = FALSE",
+            "is_cancelled = FALSE",
+            "is_optional = FALSE",
+            "LOWER(TRIM(voucher_type)) = 'receipt note'",
+        ]
+        params: dict[str, Any] = {}
+        if from_date:
+            clauses.append("voucher_date >= :from_d")
+            params["from_d"] = date.fromisoformat(from_date)
+        if to_date:
+            clauses.append("voucher_date <= :to_d")
+            params["to_d"] = date.fromisoformat(to_date)
+        sql = (
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(ABS(total_amount)), 0) AS total_amt "
+            "FROM fact_tally_vouchers WHERE " + " AND ".join(clauses)
+        )
+        row = (await ro_db.execute(text(sql), params)).first()
+        if not row or not int(row[0] or 0):
+            return None
+        return {
+            "count": int(row[0]),
+            "total_amount": str(Decimal(str(row[1] or 0)).quantize(Decimal("0.01"))),
         }

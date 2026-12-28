@@ -90,6 +90,33 @@ def _parse_arg_date(raw) -> date | None:
     return None
 
 
+def _parse_tally_row_date(raw: str) -> date | None:
+    """Parse TallyPrime voucher row dates (YYYYMMDD, ISO, DD-MM-YYYY, or D-Mon-YY/YYYY)."""
+    s = (raw or '').strip()
+    if not s:
+        return None
+    direct = _parse_arg_date(s)
+    if direct is not None:
+        return direct
+    m_compact = re.fullmatch(r'(\d{4})(\d{2})(\d{2})', s)
+    if m_compact:
+        try:
+            return date(int(m_compact.group(1)), int(m_compact.group(2)), int(m_compact.group(3)))
+        except ValueError:
+            return None
+    m_text = re.fullmatch(r'(\d{1,2})[\s\-/]([A-Za-z]{3,9})[\s\-/](\d{2}|\d{4})', s)
+    if m_text:
+        m_num = _MONTH_NAMES.get(m_text.group(2).casefold())
+        if m_num is not None:
+            y_raw = int(m_text.group(3))
+            y_num = (2000 + y_raw) if len(m_text.group(3)) == 2 else y_raw
+            try:
+                return date(y_num, m_num, int(m_text.group(1)))
+            except ValueError:
+                return None
+    return None
+
+
 def _indian_group(digits: str) -> str:
     if len(digits) <= 3:
         return digits
@@ -208,17 +235,18 @@ def _resolve_period_bounds(arguments: dict | None) -> tuple[tuple[int, int], tup
 def _disambiguate_and_filter_months(
     raw_rows: list[tuple[str, list[str]]],
     arguments: dict | None,
-) -> tuple[list[list[str]], int]:
-    """Only disambiguate/omit blank out-of-range months when BOTH from & to are supplied."""
+) -> tuple[list[list[str]], int, list[str]]:
+    """Disambiguate months and exclude out-of-range months when BOTH from & to are supplied."""
     bounds = _resolve_period_bounds(arguments)
     if bounds is None:
-        return [[p, *vals] for p, vals in raw_rows], 0
+        return [[p, *vals] for p, vals in raw_rows], 0, []
     start_ym, end_ym = bounds
     seen_months: dict[int, int] = {}
     out_rows: list[list[str]] = []
     omitted_blank = 0
+    omitted_non_blank: list[str] = []
 
-    # Walk a calendar cursor strictly when the first row matches start_ym month or wraps cleanly.
+    raw_months = {_extract_period_month_year(p)[0] for p, _ in raw_rows}
     cursor_y, cursor_m = start_ym
     for idx, (period, vals) in enumerate(raw_rows):
         m_num, y_num = _extract_period_month_year(period)
@@ -231,6 +259,10 @@ def _disambiguate_and_filter_months(
             else:
                 if idx == 0 and m_num == start_ym[1]:
                     ym = (start_ym[0], m_num)
+                    cursor_y, cursor_m = ym
+                elif idx == 0 and start_ym[1] in raw_months:
+                    anchor_y = start_ym[0] if m_num <= start_ym[1] else start_ym[0] - 1
+                    ym = (anchor_y, m_num)
                     cursor_y, cursor_m = ym
                 elif m_num == cursor_m:
                     ym = (cursor_y, cursor_m)
@@ -255,13 +287,14 @@ def _disambiguate_and_filter_months(
                     display_label = f"{period.strip()} {ym[0]}" if seen_months[m_num] > 1 else display_label
         is_blank = all(v == '' for v in vals)
         in_range = True if ym is None else (start_ym <= ym <= end_ym)
-        if not in_range and is_blank:
-            omitted_blank += 1
-            continue
         if not in_range:
-            display_label = f'{display_label} (outside requested range)'
+            if is_blank:
+                omitted_blank += 1
+            else:
+                omitted_non_blank.append(display_label)
+            continue
         out_rows.append([display_label, *vals])
-    return out_rows, omitted_blank
+    return out_rows, omitted_blank, omitted_non_blank
 
 
 def _safe_dsp_sub(entry, group: str, key: str):
@@ -296,7 +329,7 @@ def monthly_register_summary(envelope, tool='get_purchase_register', *, argument
             _fmt_inr_indian(cl, show_sign='drcr'),
         ]
         raw_rows.append((period, vals))
-    rows, omitted_blank = _disambiguate_and_filter_months(raw_rows, arguments)
+    rows, omitted_blank, omitted_non_blank = _disambiguate_and_filter_months(raw_rows, arguments)
     title = 'Purchase register — monthly summary' if tool == 'get_purchase_register' else f'{LABELS.get(tool, tool)} — monthly summary'
     note = (
         'Monthly summary for the selected date range; rows are months, not individual vouchers. '
@@ -305,11 +338,13 @@ def monthly_register_summary(envelope, tool='get_purchase_register', *, argument
     )
     if omitted_blank:
         note = f'{note} {omitted_blank} blank out-of-range months omitted.'
+    if omitted_non_blank:
+        note = f"{note} {len(omitted_non_blank)} non-empty out-of-range month(s) excluded from table ({', '.join(omitted_non_blank[:6])})."
     return {
         'title': title,
         'columns': ['Month', 'Debit amount', 'Credit amount', 'Closing balance (Tally cumulative)'],
         'rows': rows,
-        'total_rows': len(rows) if omitted_blank else len(periods),
+        'total_rows': len(rows) if (omitted_blank or omitted_non_blank) else len(periods),
         'truncated': len(periods) > 2000,
         'note': note,
     }
@@ -344,7 +379,8 @@ def _parse_outstanding_bills(envelope: dict, tool: str) -> dict:
         ov_raw = overdue_list[idx] if overdue_list is not None else ''
         ov_str = text(ov_raw).strip()
         if ov_str and not re.search(r'days?$', ov_str, re.I):
-            ov_str = f'{ov_str} days'
+            unit = 'day' if ov_str in ('1', '+1', '-1') else 'days'
+            ov_str = f'{ov_str} {unit}'
         full_rows.append([
             text(f_dict.get('BILLDATE', '')).strip(),
             text(f_dict.get('BILLREF', '')).strip(),
@@ -388,15 +424,17 @@ def _parse_flow_statement(envelope: dict, tool: str, *, arguments=None) -> dict:
         else:
             vals = ['', '', _fmt_inr_indian(entry, show_sign='drcr')]
         raw_rows.append((p_label, vals))
-    rows, omitted_blank = _disambiguate_and_filter_months(raw_rows, arguments)
+    rows, omitted_blank, omitted_non_blank = _disambiguate_and_filter_months(raw_rows, arguments)
     note = 'Flow statement from Tally (blank entries were not supplied by Tally).'
     if omitted_blank:
         note = f'{note} {omitted_blank} blank out-of-range months omitted.'
+    if omitted_non_blank:
+        note = f"{note} {len(omitted_non_blank)} non-empty out-of-range month(s) excluded from table ({', '.join(omitted_non_blank[:6])})."
     return {
         'title': LABELS[tool],
         'columns': ['Month', 'Inflow (Dr)', 'Outflow (Cr)', 'Net flow (Dr/Cr)'],
         'rows': rows,
-        'total_rows': len(rows) if omitted_blank else len(periods),
+        'total_rows': len(rows) if (omitted_blank or omitted_non_blank) else len(periods),
         'truncated': len(periods) > 2000,
         'note': note,
     }
@@ -554,19 +592,93 @@ def _parse_profit_and_loss_native(envelope: dict, tool: str) -> dict:
     }
 
 
+_PL_TRADING_GROUPS = frozenset({
+    'sales accounts', 'purchase accounts', 'direct incomes', 'direct expenses', 'stock-in-hand',
+})
+_PL_INDIRECT_GROUPS = frozenset({'indirect incomes', 'indirect expenses'})
+
+
+def _parse_decimal_opt(value) -> Decimal | None:
+    if value is None or value == '' or isinstance(value, bool):
+        return None
+    if isinstance(value, Decimal):
+        return value if value.is_finite() else None
+    if isinstance(value, int):
+        return Decimal(value)
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            return None
+        m_paren = re.fullmatch(r'\(-\)\s*(\d+(?:\.\d+)?)', raw)
+        if m_paren:
+            raw = '-' + m_paren.group(1)
+        if len(raw) > 100 or not re.fullmatch(r'-?\d+(?:\.\d+)?', raw):
+            return None
+        try:
+            dec = Decimal(raw)
+        except InvalidOperation:
+            return None
+        return dec if dec.is_finite() else None
+    return None
+
+
 def _parse_profit_and_loss_flat(payload: dict, tool: str) -> dict:
     raw_rows = payload['rows']
     rows: list[list[str]] = []
+    parsed_entries: list[tuple[str, str, Decimal | None]] = []
     for r in raw_rows[:2000]:
         if not isinstance(r, dict):
             continue
+        ledger_name = text(r.get('ledgerName', '')).strip()
+        group_name = text(r.get('groupName', '')).strip()
+        bal_dec = _parse_decimal_opt(r.get('closingBalance'))
+        parsed_entries.append((ledger_name, group_name, bal_dec))
         rows.append([
-            text(r.get('ledgerName', '')).strip(),
-            text(r.get('groupName', '')).strip(),
+            ledger_name,
+            group_name,
             _fmt_inr_indian(r.get('closingBalance'), show_sign='drcr'),
         ])
+    summary_rows: list[list[str]] = []
+    has_stock_or_purchase = False
+    if len(raw_rows) <= 2000 and parsed_entries:
+        trading_rows = [
+            b for l_name, g_name, b in parsed_entries
+            if g_name.casefold() in _PL_TRADING_GROUPS or l_name.casefold() in ('opening stock', 'closing stock')
+        ]
+        indirect_rows = [b for _, g_name, b in parsed_entries if g_name.casefold() in _PL_INDIRECT_GROUPS]
+        has_stock_rows = any(
+            g_name.casefold() == 'stock-in-hand' or l_name.casefold() in ('opening stock', 'closing stock')
+            for l_name, g_name, _ in parsed_entries
+        )
+        has_stock_or_purchase = has_stock_rows or any(
+            g_name.casefold() == 'purchase accounts' for _, g_name, _ in parsed_entries
+        )
+        if len(rows) >= 2 and all(b is not None for _, _, b in parsed_entries):
+            net_sum = sum((b for _, _, b in parsed_entries if b is not None), Decimal('0'))
+            if trading_rows and (indirect_rows or has_stock_rows):
+                trading_sum = sum((b for b in trading_rows if b is not None), Decimal('0'))
+                summary_rows.append([
+                    'Gross Profit / (Loss) — ledgers + stock',
+                    'Trading Summary',
+                    _fmt_inr_indian(trading_sum, show_sign='drcr'),
+                ])
+                summary_rows.append([
+                    'Net Profit / (Loss) — ledgers + stock',
+                    'P&L Summary',
+                    _fmt_inr_indian(net_sum, show_sign='drcr'),
+                ])
+            elif trading_rows or indirect_rows:
+                summary_rows.append([
+                    'Net Profit / (Loss) — ledgers',
+                    'P&L Summary',
+                    _fmt_inr_indian(net_sum, show_sign='drcr'),
+                ])
     note = payload.get('note') or 'Tally Trading A/c sign convention: Dr = debit/expense, Cr = credit/income (Closing Stock appears on credit side of Trading A/c).'
-    return {
+    if has_stock_or_purchase:
+        rn_note = 'Unbilled Receipt Notes ("Purchase Bills to Come") appear in Trial Balance / Balance Sheet & Closing Stock, not as $IsRevenue ledgers here.'
+        if rn_note not in note:
+            note = f'{note} {rn_note}'.strip()
+    out = {
         'title': LABELS[tool],
         'columns': ['Ledger', 'Group', 'Closing balance (Dr/Cr)'],
         'rows': rows,
@@ -574,6 +686,9 @@ def _parse_profit_and_loss_flat(payload: dict, tool: str) -> dict:
         'truncated': len(raw_rows) > 2000,
         'note': note,
     }
+    if summary_rows:
+        out['summary_rows'] = summary_rows
+    return out
 
 
 def _fmt_tally_yyyymmdd(raw: str) -> str:
@@ -587,37 +702,80 @@ def _fmt_tally_yyyymmdd(raw: str) -> str:
 def _parse_ledger_vouchers(raw_rows: list, tool: str) -> dict:
     full_cols = ['Date', 'Voucher type', 'Voucher no.', 'Particulars', 'Amount (Dr/Cr)', 'Narration', 'Ref GUID']
     full_rows: list[list[str]] = []
+    net_dec = Decimal('0')
+    all_parsed = True
+    has_opening = False
     for r in raw_rows[:2000]:
         if not isinstance(r, dict):
             continue
+        vtype = text(_ci_get(r, 'voucher_type', 'vouchertypename') or '').strip()
+        if vtype.casefold() == 'opening':
+            has_opening = True
+        amt_raw = _ci_get(r, 'amount')
+        amt_dec = _parse_decimal_opt(amt_raw)
+        if amt_dec is None:
+            all_parsed = False
+        else:
+            net_dec += amt_dec
         particulars = text(_ci_get(r, 'alternate_ledger', 'party_ledger', 'particulars') or '').strip()
         full_rows.append([
             _fmt_tally_yyyymmdd(text(_ci_get(r, 'date') or '')),
-            text(_ci_get(r, 'voucher_type', 'vouchertypename') or '').strip(),
+            vtype,
             text(_ci_get(r, 'voucher_number', 'vouchernumber') or '').strip(),
             particulars,
-            _fmt_inr_indian(_ci_get(r, 'amount'), show_sign='drcr', max_decimals=2),
+            _fmt_inr_indian(amt_raw, show_sign='drcr', max_decimals=2),
             text(_ci_get(r, 'narration') or '').strip(),
             text(_ci_get(r, 'guid') or '').strip(),
         ])
     keep_idx = [i for i in range(len(full_cols)) if any(r[i] != '' for r in full_rows)] or [0]
-    return {
+    summary_rows: list[list[str]] = []
+    note: str | None = None
+    if full_rows and len(raw_rows) <= 2000 and all_parsed:
+        label = 'Closing Balance' if has_opening else 'Net Period Movement'
+        bal_fmt = _fmt_inr_indian(net_dec, show_sign='drcr', max_decimals=2)
+        summary_full = [''] * len(full_cols)
+        label_idx = 3 if 3 in keep_idx else (next((i for i in keep_idx if i != 4), keep_idx[0]))
+        summary_full[label_idx] = label
+        if 4 in keep_idx:
+            summary_full[4] = bal_fmt
+        summary_rows.append([summary_full[i] for i in keep_idx])
+        suffix = '' if has_opening else ' (excluding any opening balance not returned by Tally)'
+        note = f'{label}: {bal_fmt}.{suffix}'
+    out = {
         'title': LABELS[tool],
         'columns': [full_cols[i] for i in keep_idx],
         'rows': [[r[i] for i in keep_idx] for r in full_rows],
         'total_rows': len(raw_rows),
         'truncated': len(raw_rows) > 2000,
-        'note': None,
+        'note': note,
     }
+    if summary_rows:
+        out['summary_rows'] = summary_rows
+    return out
 
 
-def _parse_day_book(raw_rows: list, tool: str) -> dict:
+def _parse_day_book(raw_rows: list, tool: str, *, arguments: dict | None = None) -> dict:
     full_cols = ['Date', 'Voucher type', 'Voucher no.', 'Reference', 'Party', 'Amount', 'Narration']
     optional_idx = {2, 3, 6}
-    full_rows: list[list[str]] = []
-    for r in raw_rows[:2000]:
+    d_from = _parse_arg_date(arguments.get('from')) if isinstance(arguments, dict) else None
+    d_to = _parse_arg_date(arguments.get('to')) if isinstance(arguments, dict) else None
+    enforce_cutoff = d_from is not None or d_to is not None
+    excluded_out_of_range = 0
+    latest_excluded: date | None = None
+    in_range_rows: list[dict] = []
+    for r in raw_rows:
         if not isinstance(r, dict):
             continue
+        if enforce_cutoff:
+            row_d = _parse_tally_row_date(text(_ci_get(r, 'date') or ''))
+            if row_d is not None and ((d_from is not None and row_d < d_from) or (d_to is not None and row_d > d_to)):
+                excluded_out_of_range += 1
+                if latest_excluded is None or row_d > latest_excluded:
+                    latest_excluded = row_d
+                continue
+        in_range_rows.append(r)
+    full_rows: list[list[str]] = []
+    for r in in_range_rows[:2000]:
         amt_raw = _ci_get(r, 'amount')
         amt_fmt = _fmt_inr_indian(amt_raw, show_sign='abs', max_decimals=2) if amt_raw not in (None, '') else ''
         full_rows.append([
@@ -629,16 +787,28 @@ def _parse_day_book(raw_rows: list, tool: str) -> dict:
             amt_fmt,
             text(_ci_get(r, 'narration') or '').strip(),
         ])
+    range_label = f"{arguments.get('from', '')} to {arguments.get('to', '')}" if isinstance(arguments, dict) else ''
     if not full_rows:
+        if excluded_out_of_range > 0:
+            latest_note = f"; latest voucher date in Tally reply: {latest_excluded.strftime('%d-%m-%Y')}" if latest_excluded else ''
+            return _empty_report(
+                tool,
+                note=f"No vouchers found in {range_label} ({excluded_out_of_range} out-of-range Tally voucher(s) excluded{latest_note}).",
+            )
         return _empty_report(tool, note='Tally reported no vouchers for the selected period.')
     keep_idx = [i for i in range(len(full_cols)) if i not in optional_idx or any(r[i] != '' for r in full_rows)]
+    note = (
+        f"{excluded_out_of_range} out-of-range Tally voucher(s) outside {range_label} excluded."
+        if excluded_out_of_range > 0
+        else None
+    )
     return {
         'title': LABELS[tool],
         'columns': [full_cols[i] for i in keep_idx],
         'rows': [[r[i] for i in keep_idx] for r in full_rows],
-        'total_rows': len(raw_rows),
-        'truncated': len(raw_rows) > 2000,
-        'note': None,
+        'total_rows': len(in_range_rows),
+        'truncated': len(in_range_rows) > 2000,
+        'note': note,
     }
 
 
@@ -731,11 +901,11 @@ def display(result, tool, *, arguments=None):
 
     if tool == 'get_vouchers':
         if isinstance(payload, list):
-            return _parse_day_book(payload, tool)
+            return _parse_day_book(payload, tool, arguments=arguments)
         if isinstance(payload, dict) and isinstance(payload.get('rows'), list):
-            return _parse_day_book(payload['rows'], tool)
+            return _parse_day_book(payload['rows'], tool, arguments=arguments)
         if isinstance(payload, dict) and isinstance(payload.get('DATA'), dict) and 'ROW' in payload['DATA']:
-            return _parse_day_book(_as_list(payload['DATA']['ROW']), tool)
+            return _parse_day_book(_as_list(payload['DATA']['ROW']), tool, arguments=arguments)
 
     rows = None
     if isinstance(payload, list):

@@ -86,7 +86,8 @@
         await loadActiveEngine();
       }
     } catch (e) {
-      console.warn('Engine switch error:', e);
+      const isNet = (typeof navigator !== 'undefined' && navigator.onLine === false) || /^Failed to fetch|NetworkError|Load failed/i.test(e?.message || '');
+      if (!isNet) console.warn('Engine switch error:', e);
       if (typeof status !== 'undefined' && status) status.textContent = 'AI engine switch nahi ho saka; current server engine active hai.';
       await loadActiveEngine();
     } finally {
@@ -157,7 +158,13 @@
       undo.addEventListener('click',restoreDeletedChat);notice.append(label,undo);chatList.append(notice);
     }
     if(!chatSummaries.length){const empty=document.createElement('span');empty.className='business-history-empty';empty.textContent='Saved chats yahan dikhenge.';chatList.append(empty);}
-    for(const chat of chatSummaries){
+    const visibleChats=chatSummaries.filter(chat=>{
+      const rawTitle=(chat.title||'New chat').trim()||'New chat';
+      const isEmptyUnused=chat.revision===0&&rawTitle==='New chat'&&(!Array.isArray(chat.messages)||chat.messages.length===0);
+      return !(isEmptyUnused&&chat.id!==conversationId);
+    });
+    if(!visibleChats.length&&chatSummaries.length){const empty=document.createElement('span');empty.className='business-history-empty';empty.textContent='Saved chats yahan dikhenge.';chatList.append(empty);}
+    for(const chat of visibleChats){
       const title=(chat.title||'New chat').replace(/[↗↖↘↙▦◷✧]/g,' ').replace(/([a-z])([A-Z][a-z])/g,'$1 $2').replace(/\s+/g,' ').trim()||'New chat';
       const row=document.createElement('div');row.className='business-chat-row';row.setAttribute('data-active',String(chat.id===conversationId));
       const button=document.createElement('button');button.type='button';button.className='business-chat-open';button.textContent=title;button.title=title;
@@ -199,6 +206,18 @@
   }
   async function ensureConversation(scope, marker) {
     if (conversationId) return conversationId;
+    const reusable = chatSummaries.find(c =>
+      c.revision === 0
+      && ((c.title || 'New chat').trim() === 'New chat')
+      && (!Array.isArray(c.messages) || c.messages.length === 0)
+    );
+    if (reusable) {
+      conversationId = reusable.id;
+      conversationRevision = reusable.revision;
+      store.selectConversation(conversationId);
+      renderChatList();
+      return conversationId;
+    }
     const key = JSON.stringify([scope, marker]);
     if (ensureConvPromise && ensureConvScopeEpoch === key) return ensureConvPromise;
     const orgId = JSON.parse(scope).organization_id;
@@ -510,8 +529,10 @@
       const totalItems = results.reduce((sum, r) => sum + (r.status === 'all' && r.items ? r.items.length : 0), 0);
       const partial = results.some(r => r.status === 'unavailable' || r.status === 'ambiguous');
       const hasSaved = results.some(r => r.data_source === 'saved');
+      const hasWarehouse = results.some(r => r.data_source === 'warehouse_rls');
       if (partial) return `Verified companies mein **${totalItems} stock items** mile — kuch companies verify nahi ho payin; details neeche hain:`;
       if (hasSaved) return `Aapke Tally mein **${totalItems} stock items** hain (last synced data ke saath) — neeche puri list dekh sakte hain:`;
+      if (hasWarehouse) return `Aapke synced Tally warehouse mein **${totalItems} stock items** hain — neeche closing stock ke saath puri list hai:`;
       return `Aapke live Tally mein **${totalItems} stock items** mile — neeche closing stock ke saath puri list hai:`;
     }
     if (data?.response_kind === 'purchase_history' && Array.isArray(data?.history_summary) && data.history_summary.length) {

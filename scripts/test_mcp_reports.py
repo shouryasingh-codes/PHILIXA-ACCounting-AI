@@ -136,4 +136,109 @@ class Reports(unittest.TestCase):
         self.assertIn('Tally net total: ₹61,134.20 Dr.',gst_flt['note'])
         self.assertNotIn('200000000004',gst_flt['note'])
 
+    def test_cl2_b05_day_book_enforces_strict_date_range_cutoff(self):
+        vouchers = {'rows': [
+            {'DATE': '1-Oct-26', 'VOUCHER_TYPE': 'Purchase', 'VOUCHER_NUMBER': '1', 'PARTY_LEDGER': 'Vendor A', 'AMOUNT': '1000'},
+            {'DATE': '2-Nov-26', 'VOUCHER_TYPE': 'Purchase', 'VOUCHER_NUMBER': '24', 'PARTY_LEDGER': 'TimeNet', 'AMOUNT': '384798'},
+            {'DATE': '20261102', 'VOUCHER_TYPE': 'Receipt Note', 'VOUCHER_NUMBER': '3', 'PARTY_LEDGER': 'Sharma Traders', 'AMOUNT': '1750'},
+        ]}
+        # Audit #22a repro: today (28-12-2026) returns 0 rows instead of Oct-Nov vouchers
+        today_view = display(reply(vouchers), 'get_vouchers', arguments={'from': '28-12-2026', 'to': '28-12-2026'})
+        self.assertEqual(today_view['rows'], [])
+        self.assertEqual(today_view['total_rows'], 0)
+        self.assertIn('3 out-of-range Tally voucher(s) excluded', today_view['note'])
+        self.assertIn('02-11-2026', today_view['note'])
+
+        # Partial month cutoff excludes October rows cleanly
+        nov_view = display(reply(vouchers), 'get_vouchers', arguments={'from': '01-11-2026', 'to': '30-11-2026'})
+        self.assertEqual(nov_view['total_rows'], 2)
+        self.assertEqual(len(nov_view['rows']), 2)
+        self.assertTrue(all('Oct' not in r[0] for r in nov_view['rows']))
+        self.assertIn('1 out-of-range Tally voucher(s) outside 01-11-2026 to 30-11-2026 excluded.', nov_view['note'])
+
+    def test_cl2_b06_register_excludes_non_blank_out_of_range_months(self):
+        # Audit #23 repro: September 2026 Purchase Register must not leak October/November rows
+        reg_sep = {'ENVELOPE': {
+            'DSPPERIOD': ['September', 'October', 'November'],
+            'DSPACCINFO': [
+                None,
+                {'DSPDRAMT': {'DSPDRAMTA': '-25730.20'}, 'DSPCRAMT': None, 'DSPCLAMT': {'DSPCLAMTA': '-25730.20'}},
+                {'DSPDRAMT': {'DSPDRAMTA': '-385270.00'}, 'DSPCRAMT': None, 'DSPCLAMT': {'DSPCLAMTA': '-411000.20'}},
+            ],
+        }}
+        view_sep = display(reply(reg_sep), 'get_purchase_register', arguments={'from': '01-09-2026', 'to': '30-09-2026'})
+        self.assertEqual(view_sep['rows'], [['September', '', '', '']])
+        self.assertEqual(view_sep['total_rows'], 1)
+        flat_rows = ' '.join(' '.join(r) for r in view_sep['rows'])
+        self.assertNotIn('October', flat_rows)
+        self.assertNotIn('November', flat_rows)
+        self.assertNotIn('outside requested range', flat_rows)
+        self.assertIn('2 non-empty out-of-range month(s) excluded from table (October, November)', view_sep['note'])
+
+        # FY-leading rows (April..November) anchored cleanly so September is kept and Oct/Nov excluded
+        reg_fy = {'ENVELOPE': {
+            'DSPPERIOD': ['April', 'May', 'June', 'July', 'August', 'September', 'October', 'November'],
+            'DSPACCINFO': [
+                None, None, None, None, None,
+                {'DSPDRAMT': {'DSPDRAMTA': '-500.00'}, 'DSPCRAMT': None, 'DSPCLAMT': {'DSPCLAMTA': '-500.00'}},
+                {'DSPDRAMT': {'DSPDRAMTA': '-25730.20'}, 'DSPCRAMT': None, 'DSPCLAMT': {'DSPCLAMTA': '-26230.20'}},
+                {'DSPDRAMT': {'DSPDRAMTA': '-385270.00'}, 'DSPCRAMT': None, 'DSPCLAMT': {'DSPCLAMTA': '-411500.20'}},
+            ],
+        }}
+        view_fy = display(reply(reg_fy), 'get_purchase_register', arguments={'from': '01-09-2026', 'to': '30-09-2026'})
+        self.assertEqual(view_fy['rows'], [['September', '₹500.00', '', '₹500.00 Dr']])
+        self.assertEqual(view_fy['total_rows'], 1)
+        self.assertIn('5 blank out-of-range months omitted.', view_fy['note'])
+        self.assertIn('2 non-empty out-of-range month(s) excluded from table (October, November)', view_fy['note'])
+
+    def test_cl3_b10_profit_and_loss_summary_and_receipt_note_disclosure(self):
+        pl = display(reply({'rows': [
+            {'ledgerName': 'Purchases', 'groupName': 'Purchase Accounts', 'closingBalance': '-349865.00'},
+            {'ledgerName': 'Sales', 'groupName': 'Sales Accounts', 'closingBalance': '500000.00'},
+            {'ledgerName': 'Rent', 'groupName': 'Indirect Expenses', 'closingBalance': '-25000.00'},
+            {'ledgerName': 'Closing Stock', 'groupName': 'Stock-in-Hand', 'closingBalance': '10000.00'},
+        ]}), 'get_profit_and_loss')
+        # Raw Tally rows preserved verbatim
+        self.assertEqual(len(pl['rows']), 4)
+        self.assertEqual(pl['total_rows'], 4)
+        self.assertEqual(pl['rows'][0], ['Purchases', 'Purchase Accounts', '₹3,49,865.00 Dr'])
+        # Additive summary_rows compute exact Decimal Gross/Net Profit
+        self.assertEqual(pl['summary_rows'], [
+            ['Gross Profit / (Loss) — ledgers + stock', 'Trading Summary', '₹1,60,135.00 Cr'],
+            ['Net Profit / (Loss) — ledgers + stock', 'P&L Summary', '₹1,35,135.00 Cr'],
+        ])
+        self.assertIn('Unbilled Receipt Notes', pl['note'])
+
+    def test_cl3_b10_ledger_vouchers_closing_balance_summary(self):
+        lv_with_open = display(reply({'DATA': {'ROW': [
+            {'DATE': '1-Apr-26', 'VOUCHER_TYPE': 'Opening', 'AMOUNT': '-1000.00'},
+            {'DATE': '2-Nov-26', 'VOUCHER_TYPE': 'Purchase', 'VOUCHER_NUMBER': '24',
+             'ALTERNATE_LEDGER': 'Purchases', 'AMOUNT': '384798.00', 'NARRATION': 'ok', 'GUID': 'g-1'},
+        ]}}), 'get_ledger_vouchers')
+        # Existing columns/rows verbatim including Ref GUID
+        self.assertEqual(lv_with_open['columns'], ['Date', 'Voucher type', 'Voucher no.', 'Particulars', 'Amount (Dr/Cr)', 'Narration', 'Ref GUID'])
+        self.assertEqual(lv_with_open['rows'][1][-1], 'g-1')
+        self.assertEqual(lv_with_open['summary_rows'], [['', '', '', 'Closing Balance', '₹3,83,798.00 Cr', '', '']])
+        self.assertIn('Closing Balance: ₹3,83,798.00 Cr.', lv_with_open['note'])
+
+        lv_no_open = display(reply({'DATA': {'ROW': [
+            {'DATE': '2-Nov-26', 'VOUCHER_TYPE': 'Purchase', 'VOUCHER_NUMBER': '24',
+             'ALTERNATE_LEDGER': 'Purchases', 'AMOUNT': '384798.00', 'NARRATION': 'ok', 'GUID': 'g-1'},
+        ]}}), 'get_ledger_vouchers')
+        self.assertEqual(lv_no_open['summary_rows'], [['', '', '', 'Net Period Movement', '₹3,84,798.00 Cr', '', '']])
+        self.assertIn('excluding any opening balance', lv_no_open['note'])
+
+    def test_cl3_b12_outstanding_bills_singular_day(self):
+        bills = display(reply({'ENVELOPE': {
+            'BILLFIXED': [
+                {'BILLDATE': '1-Nov-26', 'BILLREF': 'B-1', 'BILLPARTY': 'Vendor A'},
+                {'BILLDATE': '2-Nov-26', 'BILLREF': 'B-2', 'BILLPARTY': 'Vendor B'},
+            ],
+            'BILLCL': ['1000.00', '2000.00'],
+            'BILLDUE': ['2-Nov-26', '2-Nov-26'],
+            'BILLOVERDUE': ['1', '2'],
+        }}), 'get_bills_payable')
+        self.assertEqual(bills['rows'][0][5], '1 day')
+        self.assertEqual(bills['rows'][1][5], '2 days')
+
 if __name__=='__main__':unittest.main()

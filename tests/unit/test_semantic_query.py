@@ -1478,3 +1478,622 @@ async def test_pr42_in_filter_group_resolution_and_overdue_headline(monkeypatch)
     assert "Oldest overdue:" in headline_ov
     assert "87 days" in headline_ov
     assert "Top " not in headline_ov
+
+
+@pytest.mark.asyncio
+async def test_cl1_b01_group_fuzzy_boundaries_and_missing_group_notice():
+    from types import SimpleNamespace
+    from app.services.routing.query_orchestrator import _format_analytics_response
+    from app.services.tally import semantic_query as sq
+
+    # Distinct CoA groups must never cross-match via shared noise tokens ("accounts", "a/c", etc.)
+    for bad_candidate in (
+        "sales accounts",
+        "purchase accounts",
+        "capital account",
+        "direct expenses",
+        "sundry creditors",
+        "sundry debtors",
+        "loan accounts",
+        "bank od a/c",
+    ):
+        assert _score_group_match("Bank Accounts", bad_candidate) < 0.72, f"Bank Accounts matched {bad_candidate}"
+    assert _score_group_match("Sundry Debtors", "sundry creditors") < 0.72
+    assert _score_group_match("Direct Expenses", "indirect expenses") < 0.72
+    assert _score_group_match("accounts", "sales accounts") == 0.0
+
+    # Legitimate abbreviations, typos, and noise-token equivalence must still pass
+    assert _score_group_match("fix asset", "fixed assets") >= 0.85
+    assert _score_group_match("sundry debetor", "sundry debtors") >= 0.80
+    assert _score_group_match("debetor", "debtors") >= 0.80
+    assert _score_group_match("cash", "cash-in-hand") >= 0.90
+    assert _score_group_match("suspense account", "suspense a/c") >= 0.90
+
+    # Real resolve_entities() against a company with Cash-in-Hand, Sales Accounts, Purchase Accounts (no Bank Accounts)
+    class _FakeGroupDB:
+        async def execute(self, _stmt):
+            return SimpleNamespace(
+                all=lambda: [
+                    ("Cash-in-Hand", "|current assets|cash-in-hand|"),
+                    ("Sales Accounts", "|sales accounts|"),
+                    ("Purchase Accounts", "|purchase accounts|"),
+                ]
+            )
+
+    q_cash_bank = SemanticQuery(
+        dataset="ledger_balances",
+        metrics=["closing_balance"],
+        dimensions=["party_name", "parent_group"],
+        filters=[SemanticFilter(field="ledger_group", op="in", values=["Cash-in-Hand", "Bank Accounts"])],
+    )
+    resolved_q, clar, resolutions = await sq.resolve_entities(_FakeGroupDB(), q_cash_bank)
+    assert clar is None
+    assert "sales accounts" not in resolved_q.filters[0].values
+    assert "purchase accounts" not in resolved_q.filters[0].values
+    assert "cash-in-hand" in resolved_q.filters[0].values
+    assert {"field": "ledger_group", "query": "Bank Accounts", "status": "missing"} in resolutions
+
+    # Mixed result (valid Cash row + missing Bank Accounts group) discloses missing group honestly
+    headline_mixed, report_mixed = _format_analytics_response(
+        "Philixa Test",
+        resolved_q,
+        {
+            "rows": [{"party_name": "Cash", "parent_group": "Cash-in-Hand", "closing_balance": "0.00"}],
+            "dimensions": ["party_name", "parent_group"],
+            "metrics": ["closing_balance"],
+            "total_rows": 1,
+            "truncated": False,
+            "totals": {"closing_balance": "0.00"},
+            "entity_resolutions": resolutions,
+            "missing_groups": ["Bank Accounts"],
+            "watermark": {"last_synced_at": "2026-12-28T14:35:43+05:30", "last_voucher_alter_id": 38},
+        },
+    )
+    assert "Bank Accounts group/ledger Tally mein nahi mila" in headline_mixed
+    assert "Bank Accounts group/ledger Tally mein nahi mila" in (report_mixed["note"] or "")
+
+    # Empty result for single missing group states explicit missing-group notice
+    q_bank_only = SemanticQuery(
+        dataset="ledger_balances",
+        metrics=["closing_balance"],
+        dimensions=["party_name"],
+        filters=[SemanticFilter(field="ledger_group", op="eq", value="Bank Accounts")],
+    )
+    headline_empty, report_empty = _format_analytics_response(
+        "Philixa Test",
+        q_bank_only,
+        {
+            "rows": [],
+            "dimensions": ["party_name"],
+            "metrics": ["closing_balance"],
+            "total_rows": 0,
+            "truncated": False,
+            "totals": {},
+            "entity_resolutions": [{"field": "ledger_group", "query": "Bank Accounts", "status": "missing"}],
+            "missing_groups": ["Bank Accounts"],
+            "watermark": {"last_synced_at": "2026-12-28T14:35:43+05:30", "last_voucher_alter_id": 38},
+        },
+    )
+    assert "Bank Accounts" in headline_empty and "nahi mila" in headline_empty
+    assert "Bank Accounts" in (report_empty["note"] or "")
+
+
+def test_cl1_b02_timeless_gst_items_route_to_stock_balances_not_sales():
+    from decimal import Decimal
+    from app.services.routing.intent_router import validate_evidence
+
+    ctx = {"today_date": "2026-12-28", "company_id": "c1", "company_name": "Philixa Test"}
+
+    # Exact audit #11 repro: LLM wrongly emits sales_items for timeless GST item catalog query
+    wire_sales_mistake = intent_router_model.WireRoute(
+        intent="analytics_query",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="sales_items",
+            metrics=["total_sales"],
+            dimensions=["item_name"],
+            filters=[SemanticFilter(field="gst_rate", op="eq", value="18%")],
+        ),
+    )
+    dec_fixed = intent_router_model.resolve(wire_sales_mistake, ctx, "18% GST wale items dikhao")
+    validate_evidence(dec_fixed, "18% GST wale items dikhao", ctx)
+    q_fixed = compile_analytics_spec(dec_fixed.analytics)
+    assert q_fixed.dataset == "stock_balances"
+    assert "item_name" in q_fixed.dimensions
+    assert "gst_rate" in q_fixed.dimensions
+    assert any(f.field == "gst_rate" and f.op == "eq" and f.value == "18" for f in q_fixed.filters)
+    sql_fixed, params_fixed, _, _ = compile_semantic_query(q_fixed)
+    assert "FROM dim_tally_stock_items s" in sql_fixed
+    assert params_fixed["p_0"] == Decimal("18")
+
+    # LLM already choosing stock_balances with filter-only dimensions still includes item_name + gst_rate
+    wire_stock = intent_router_model.WireRoute(
+        intent="analytics_query",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="stock_balances",
+            metrics=["closing_value", "closing_qty"],
+            dimensions=[],
+            filters=[SemanticFilter(field="gst_rate", op="eq", value="18")],
+        ),
+    )
+    dec_stock = intent_router_model.resolve(wire_stock, ctx, "18% GST wale items dikhao")
+    q_stock = compile_analytics_spec(dec_stock.analytics)
+    assert q_stock.dataset == "stock_balances"
+    assert q_stock.dimensions == ["item_name", "gst_rate"]
+
+    # HSN catalog query without sales/purchase wording -> stock_balances
+    wire_hsn = intent_router_model.WireRoute(
+        intent="analytics_query",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="sales_items",
+            metrics=["total_sales"],
+            dimensions=["item_name", "hsn_code"],
+            filters=[SemanticFilter(field="hsn_code", op="is_not_null")],
+        ),
+    )
+    dec_hsn = intent_router_model.resolve(wire_hsn, ctx, "HSN wale items dikhao")
+    assert dec_hsn.analytics.dataset == "stock_balances"
+
+    # Explicit sales query MUST remain sales_items
+    wire_explicit_sales = intent_router_model.WireRoute(
+        intent="analytics_query",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="sales_items",
+            metrics=["total_sales"],
+            dimensions=["item_name"],
+            filters=[SemanticFilter(field="gst_rate", op="eq", value="18")],
+        ),
+    )
+    dec_sales = intent_router_model.resolve(wire_explicit_sales, ctx, "18% GST wali sales dikhao")
+    assert dec_sales.analytics.dataset == "sales_items"
+
+    # Explicit purchase query MUST remain purchase_items
+    wire_explicit_pur = intent_router_model.WireRoute(
+        intent="analytics_query",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_spend"],
+            dimensions=["item_name"],
+            filters=[SemanticFilter(field="gst_rate", op="eq", value="18")],
+        ),
+    )
+    dec_pur = intent_router_model.resolve(wire_explicit_pur, ctx, "18% GST wali purchase dikhao")
+    assert dec_pur.analytics.dataset == "purchase_items"
+
+
+def test_cl1_b03_top_supplier_ranking_aggregates_by_party_name_only():
+    from app.services.routing.query_orchestrator import (
+        _format_analytics_response,
+        _purchase_history_analytics_spec,
+    )
+
+    ctx = {"today_date": "2026-12-28", "company_id": "c1", "company_name": "Philixa Test"}
+    msg = "Sabse zyada purchase kis supplier se hui hai?"
+
+    # Path A: supplier_query with ranking="top_spend" -> normalized to "top_supplier"
+    wire_sup = intent_router_model.WireRoute(
+        intent="supplier_query",
+        supplier_question={"data": "purchases", "ranking": "top_spend", "quote": "Sabse zyada purchase kis supplier"},
+    )
+    dec_sup = intent_router_model.resolve(wire_sup, ctx, msg)
+    assert dec_sup.intent == "purchase_history_read"
+    assert dec_sup.ranking == "top_supplier"
+    spec_sup = _purchase_history_analytics_spec(dec_sup)
+    assert spec_sup.dimensions == ["party_name"]
+    assert spec_sup.order_by == "total_spend"
+    q_sup = compile_analytics_spec(spec_sup)
+    headline, report = _format_analytics_response(
+        "Philixa Test",
+        q_sup,
+        {
+            "rows": [
+                {"party_name": "TimeNet", "total_spend": "326100.00", "voucher_count": "1"},
+                {"party_name": "Sharma Traders", "total_spend": "8750.00", "voucher_count": "1"},
+            ],
+            "dimensions": ["party_name"],
+            "metrics": ["total_spend", "voucher_count"],
+            "total_rows": 2,
+            "truncated": False,
+            "totals": {"total_spend": "334850.00", "voucher_count": "2"},
+            "watermark": {"last_synced_at": "2026-12-28T14:35:43+05:30", "last_voucher_alter_id": 38},
+        },
+    )
+    assert "Top **TimeNet**: **₹3,26,100**" in headline
+    assert "Processor Intel" not in headline
+    assert "(excl. GST)" in report["title"]
+
+    # Path B: analytics_query wrongly grouped by item_name + party_name -> normalized to ["party_name"] only
+    wire_aq = intent_router_model.WireRoute(
+        intent="analytics_query",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_spend", "total_qty"],
+            dimensions=["item_name", "party_name"],
+            order_by="total_spend",
+            order_dir="desc",
+        ),
+    )
+    dec_aq = intent_router_model.resolve(wire_aq, ctx, msg)
+    assert dec_aq.analytics.dimensions == ["party_name"]
+    assert "total_qty" not in dec_aq.analytics.metrics
+    assert dec_aq.analytics.order_by == "total_spend"
+
+    # Control 1: item ranking MUST preserve item_name
+    wire_item = intent_router_model.WireRoute(
+        intent="analytics_query",
+        analytics=AnalyticsSpec(
+            op="query",
+            dataset="purchase_items",
+            metrics=["total_spend", "total_qty"],
+            dimensions=["item_name", "party_name"],
+            order_by="total_spend",
+            order_dir="desc",
+        ),
+    )
+    dec_item = intent_router_model.resolve(wire_item, ctx, "Sabse zyada kaunsa item kharida?")
+    assert dec_item.analytics.dimensions == ["item_name", "party_name"]
+
+    # Control 2: explicit item breakdown MUST preserve item_name
+    dec_breakdown = intent_router_model.resolve(
+        wire_item, ctx, "Sabse zyada supplier aur item wise purchase breakdown dikhao"
+    )
+    assert dec_breakdown.analytics.dimensions == ["item_name", "party_name"]
+
+
+@pytest.mark.asyncio
+async def test_cl1_b04_overdue_bills_true_total_truncation_tiebreak_and_aging_as_of(monkeypatch):
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from app.services.routing.query_orchestrator import _format_analytics_response
+    from app.services.tally import semantic_query as sq
+
+    q_ov = SemanticQuery(
+        dataset="bills_outstanding",
+        metrics=["total_amount", "overdue_amount"],
+        dimensions=["party_name", "bill_ref", "overdue_days"],
+        order_by="overdue_days",
+        order_dir="desc",
+        limit=20,
+    )
+    sql, params, _, _ = compile_semantic_query(q_ov, today_date="2026-12-28")
+    assert "COUNT(*) OVER() AS _meta_total_rows" in sql
+    assert "SUM(ABS(COALESCE(SUM(vl.amount), 0))) OVER() AS _meta_sum_total_amount" in sql
+    assert (
+        "ORDER BY dim_overdue_days DESC NULLS LAST, met_overdue_amount DESC NULLS LAST, "
+        "dim_party_name ASC NULLS LAST, dim_bill_ref ASC NULLS LAST"
+    ) in sql
+    assert params["limit_n"] == 20
+
+    # Simulate 20 returned rows out of 25 total (largest bill TimeNet ₹3,84,798 sits in truncated 5 rows)
+    fake_rows = [
+        {
+            "dim_party_name": "Sharma Traders",
+            "dim_bill_ref": "B-01",
+            "dim_overdue_days": 88,
+            "met_total_amount": Decimal("2800.00"),
+            "met_overdue_amount": Decimal("2800.00"),
+            "_meta_has_assumed_due_date": True,
+            "_meta_total_rows": 25,
+            "_meta_sum_total_amount": Decimal("411000.20"),
+            "_meta_sum_overdue_amount": Decimal("411000.20"),
+        },
+        {
+            "dim_party_name": "Sharma Traders",
+            "dim_bill_ref": "B-02",
+            "dim_overdue_days": 88,
+            "met_total_amount": Decimal("1750.00"),
+            "met_overdue_amount": Decimal("1750.00"),
+            "_meta_has_assumed_due_date": True,
+            "_meta_total_rows": 25,
+            "_meta_sum_total_amount": Decimal("411000.20"),
+            "_meta_sum_overdue_amount": Decimal("411000.20"),
+        },
+    ] + [
+        {
+            "dim_party_name": f"Vendor {i}",
+            "dim_bill_ref": f"B-{i+3:02d}",
+            "dim_overdue_days": 80 - i,
+            "met_total_amount": Decimal("1202.89"),
+            "met_overdue_amount": Decimal("1202.89"),
+            "_meta_has_assumed_due_date": False,
+            "_meta_total_rows": 25,
+            "_meta_sum_total_amount": Decimal("411000.20"),
+            "_meta_sum_overdue_amount": Decimal("411000.20"),
+        }
+        for i in range(18)
+    ]
+
+    wm = SimpleNamespace(
+        last_synced_at=datetime(2026, 12, 28, 9, 0, tzinfo=timezone.utc),
+        masters_synced_at=datetime(2026, 12, 28, 9, 0, tzinfo=timezone.utc),
+        last_master_alter_id=10,
+        last_voucher_alter_id=38,
+    )
+
+    class _FakeRODB:
+        async def scalar(self, _stmt):
+            return wm
+
+        async def execute(self, _stmt, _params=None):
+            return SimpleNamespace(mappings=lambda: SimpleNamespace(all=lambda: fake_rows))
+
+    @asynccontextmanager
+    async def _fake_session(_org, _comp):
+        yield _FakeRODB()
+
+    monkeypatch.setattr(sq, "analytics_session", _fake_session)
+    exec_res = await sq.execute_semantic_query("org-1", "comp-1", q_ov, today_date="2026-12-28")
+    assert exec_res["warehouse_ready"] is True
+    assert len(exec_res["rows"]) == 20
+    assert exec_res["total_rows"] == 25
+    assert exec_res["truncated"] is True
+    assert exec_res["totals"]["total_amount"] == "411000.20"
+    assert exec_res["aging_as_of"] == "2026-12-28"
+
+    headline, report = _format_analytics_response("Philixa Test", q_ov, exec_res)
+    assert "Oldest overdue:" in headline
+    assert "₹2,800" in headline
+    assert "Total (25 rows): **₹4,11,000.20** (showing top 20 of 25 — truncated)" in headline
+    assert "Aging as of 2026-12-28" in headline
+    assert report["total_rows"] == 25
+    assert report["truncated"] is True
+    assert report["as_of"] == "2026-12-28"
+    assert report["period"] == "As of 2026-12-28 (IST)"
+    assert "Showing 20 of 25 matching rows" in (report["note"] or "")
+    assert "Overdue aging calculated as of 2026-12-28 (IST)" in (report["note"] or "")
+
+
+@pytest.mark.asyncio
+async def test_cl2_b08_groq_provider_uncertain_and_transport_failover_plus_case_insensitive_quote(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.ai import engine_manager, groq_gateway
+    from app.ai.provider import AIExtractionError
+    from app.services.purchase.purchase_message import Mention, MessageFields, grounded
+    from app.services.routing import intent_router_model as irm
+
+    monkeypatch.setattr(irm, "ready", lambda: True)
+    monkeypatch.setattr(engine_manager, "get_active_engine", AsyncMock(return_value="groq"))
+    monkeypatch.setattr(
+        irm,
+        "get_settings",
+        lambda: SimpleNamespace(
+            gemini_api_key="gk",
+            ai_api_key="k",
+            groq_api_key="k",
+            ai_economy_model="openai/gpt-oss-20b",
+        ),
+    )
+    monkeypatch.setenv("PHILIXA_CROSS_PROVIDER_FAILOVER", "1")
+    monkeypatch.setattr(
+        irm,
+        "_classify_gemini",
+        AsyncMock(
+            return_value=(
+                '{"intent":"help","context_relation":"standalone","conversational_reply":"OK"}',
+                {"usage": {"input_tokens": 10}},
+            )
+        ),
+    )
+
+    for exc, expected_reason in (
+        (groq_gateway.QuotaDeferred("provider_uncertain", sent=True), "provider_uncertain"),
+        (groq_gateway.QuotaDeferred("quota_ledger_unavailable"), "quota_ledger_unavailable"),
+        (AIExtractionError("AI provider timed out after 7 seconds."), "timeout"),
+        (AIExtractionError("AI provider request failed: connection reset"), "provider_error"),
+    ):
+        monkeypatch.setattr(irm, "_classify_groq", AsyncMock(side_effect=exc))
+        decision, usage = await irm.classify("Trial Balance dikhao", {}, "r" * 32)
+        assert decision.intent == "help"
+        assert usage["provider"] == "gemini"
+        assert usage["selected_provider"] == "groq"
+        assert usage["failover_from"] == "groq"
+        assert usage["failover_reason"] == expected_reason
+
+    # purchase_message.grounded() accepts case/whitespace differences while rejecting ungrounded quotes
+    src_msg = "Sharma Traders se 10 bags Cement 350 ke rate se kharida"
+    ok_res = grounded(
+        src_msg,
+        MessageFields(
+            updates=[Mention(path="party_name", value="Sharma Traders", quote="sharma   traders")],
+            unsupported_reason=None,
+        ),
+    )
+    assert ok_res == [{"path": "party_name", "value": "Sharma Traders", "quote": "sharma   traders"}]
+
+    with pytest.raises(ValueError, match="Message evidence missing"):
+        grounded(
+            src_msg,
+            MessageFields(
+                updates=[Mention(path="party_name", value="TimeNet", quote="TimeNet")],
+                unsupported_reason=None,
+            ),
+        )
+
+
+@pytest.mark.asyncio
+async def test_cl3_b10_ledger_vouchers_auto_resolves_party_and_pnl_receipt_note_note(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.services.routing import business_router as br
+    from app.services.routing.intent_router import RouteDecision
+    from app.services.tally import semantic_query as sq, tally_mcp_service
+
+    captured_calls = []
+
+    async def _fake_read_report(_db, _principal, parsed):
+        captured_calls.append(parsed)
+        if parsed.mcp_tool == "get_ledger_vouchers":
+            return {
+                "capability": "read_result",
+                "cache_hit": True,
+                "mcp_report": {
+                    "company": "Philixa Test",
+                    "title": "Ledger transactions",
+                    "columns": ["Date", "Particulars", "Amount (Dr/Cr)", "Ref GUID"],
+                    "rows": [["02-11-2026", "Purchases", "₹3,84,798.00 Cr", "g1"]],
+                    "summary_rows": [["", "Net Period Movement", "₹3,84,798.00 Cr", ""]],
+                    "total_rows": 1,
+                    "note": "Net Period Movement: ₹3,84,798.00 Cr.",
+                },
+            }
+        return {
+            "capability": "read_result",
+            "mcp_report": {
+                "company": "Philixa Test",
+                "title": "Profit and loss",
+                "columns": ["Ledger", "Group", "Closing balance (Dr/Cr)"],
+                "rows": [
+                    ["Purchases", "Purchase Accounts", "₹3,49,865.00 Dr"],
+                    ["Closing Stock", "Stock-in-Hand", "₹10,000.00 Cr"],
+                ],
+                "summary_rows": [
+                    ["Gross Profit / (Loss) — ledgers + stock", "Trading Summary", "₹3,39,865.00 Dr"],
+                ],
+                "total_rows": 2,
+                "note": "Tally Trading A/c sign convention.",
+            },
+        }
+
+    monkeypatch.setattr(tally_mcp_service, "read_report", _fake_read_report)
+    monkeypatch.setattr(
+        sq,
+        "resolve_ledger_fuzzy",
+        AsyncMock(return_value={"warehouse_ready": True, "ambiguous": False, "matched": {"name": "TimeNet"}}),
+    )
+    monkeypatch.setattr(
+        sq,
+        "get_receipt_note_summary_warehouse",
+        AsyncMock(return_value={"count": 3, "total_amount": "1950.00"}),
+    )
+
+    principal = SimpleNamespace(organization_id="org-1", user_id="u-1", role="owner")
+    ctx = {"company_id": "a" * 32, "company_name": "Philixa Test", "company_identity": "id-1", "today_date": "2026-12-28"}
+
+    # 1. party_name=None still auto-resolves "TimeNet ka ledger statement dikhao" with FY default
+    d_lv = RouteDecision(intent="report_read", relation="standalone", handler="domain_read", report="get_ledger_vouchers", reason="test")
+    res_lv = await br._dispatch_report_read(object(), principal, d_lv, ctx, message="TimeNet ka ledger statement dikhao")
+    assert captured_calls[0].mcp_arguments == {"ledgerName": "TimeNet", "from": "01-04-2026", "to": "28-12-2026"}
+    assert "Source: Live Tally (cached)" in res_lv["response"]
+    assert "Net Period Movement" in res_lv["response"]
+
+    # 2. P&L appends factual Receipt Note disclosure without altering row totals
+    d_pl = RouteDecision(intent="report_read", relation="standalone", handler="domain_read", report="get_profit_and_loss", reason="test")
+    res_pl = await br._dispatch_report_read(object(), principal, d_pl, ctx, message="Profit and Loss dikhao")
+    note = res_pl["mcp_report"]["note"]
+    assert "3 posted Receipt Note voucher(s)" in note
+    assert "₹1,950" in note
+    assert "Gross Profit / (Loss)" in res_pl["response"]
+    assert res_pl["mcp_report"]["rows"][0][2] == "₹3,49,865.00 Dr"
+
+
+@pytest.mark.asyncio
+async def test_cl3_b13_route_timing_telemetry_and_deferred_ledger_groups(monkeypatch):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.services.purchase import purchase_draft_service as drafts
+    from app.services.routing import business_router as br, route_cache
+    from app.services.routing.business_command_service import CommandRequest
+    from app.services.routing.intent_router import RouteDecision
+    from app.services.tally import semantic_query as sq
+
+    rows_by_id = {}
+
+    class _FakeRouteDB:
+        async def scalar(self, _stmt):
+            if not rows_by_id:
+                return None
+            val = next(iter(rows_by_id.values()))
+            return val.status if _FakeRouteDB._last_status_check else val
+
+        _last_status_check = False
+
+        async def execute(self, stmt, _params=None):
+            nonlocal rows_by_id
+            sql_txt = str(stmt)
+            if "INSERT INTO business_routes" in sql_txt:
+                p = stmt.compile().params
+                r = SimpleNamespace(
+                    id=p["id"],
+                    organization_id=p["organization_id"],
+                    user_id=p["user_id"],
+                    conversation_id=p["conversation_id"],
+                    request_id=p["request_id"],
+                    input_hash=p["input_hash"],
+                    status=p["status"],
+                    context_data=p["context_data"],
+                    decision={},
+                    result={},
+                    telemetry={},
+                    updated_at=datetime.now(timezone.utc),
+                )
+                rows_by_id[p["id"]] = r
+            return SimpleNamespace()
+
+        async def commit(self):
+            pass
+
+        async def rollback(self):
+            pass
+
+    monkeypatch.setattr(drafts, "list_companies", AsyncMock(return_value={"companies": [{"id": "c" * 32}]}))
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=SimpleNamespace(id="c" * 32, name="Philixa Test", identity="id-1")))
+    monkeypatch.setattr(br, "assert_fresh", AsyncMock())
+    monkeypatch.setattr(br, "validate_evidence", lambda *_a, **_k: None)
+    monkeypatch.setattr(br, "dispatch", AsyncMock(return_value={"response": "OK", "status": "completed", "timing": {"db_ms": 11, "cache_ms": 3}}))
+
+    grp_mock = AsyncMock(return_value=["Bank Accounts", "Cash-in-Hand"])
+    monkeypatch.setattr(sq, "get_known_ledger_groups_warehouse", grp_mock)
+    cached_dec = RouteDecision(intent="report_read", relation="standalone", handler="domain_read", report="get_funds_flow", reason="cache")
+    monkeypatch.setattr(route_cache, "get_cached_route", AsyncMock(return_value=cached_dec))
+
+    principal = SimpleNamespace(organization_id="org-1", user_id="u-1", session_id="s-1", role="owner")
+    db = _FakeRouteDB()
+
+    orig_scalar = db.scalar
+    scalar_calls = {"n": 0}
+    async def _smart_scalar(stmt):
+        scalar_calls["n"] += 1
+        s = str(stmt).strip()
+        if s.startswith("SELECT business_routes.status") and rows_by_id:
+            return next(iter(rows_by_id.values())).status
+        return await orig_scalar(stmt)
+    db.scalar = _smart_scalar
+
+    req = CommandRequest(text="Funds Flow dikhao", request_id="r" * 32)
+    await br.route(db, principal, req)
+
+    # Route cache hit skips the extra FORCE RLS ledger group fetch!
+    grp_mock.assert_not_called()
+    saved_row = next(iter(rows_by_id.values()))
+    tel = saved_row.telemetry
+    for k in ("route_ms", "db_ms", "cache_ms", "llm_ms", "dispatch_ms"):
+        assert k in tel, f"missing {k}"
+    assert tel["db_ms"] >= 11
+    assert tel["cache_ms"] >= 3
+    assert tel["llm_ms"] == 0
+    assert tel["path"] == "route_cache"
+
+    # Now verify LLM cache-miss path DOES call get_known_ledger_groups_warehouse
+    rows_by_id.clear()
+    monkeypatch.setattr(route_cache, "get_cached_route", AsyncMock(return_value=None))
+    monkeypatch.setattr(route_cache, "store_cached_route", AsyncMock(return_value=True))
+    async def _fake_reserve(_db, r):
+        r.telemetry = {**r.telemetry, "model_attempts": 1}
+    monkeypatch.setattr(br, "reserve_model", _fake_reserve)
+    from app.services.routing import intent_router_model as irm
+    from app.ai import engine_manager
+    monkeypatch.setattr(engine_manager, "get_active_engine", AsyncMock(return_value="gemini"))
+    monkeypatch.setattr(irm, "classify", AsyncMock(return_value=(cached_dec, {"provider": "gemini"})))
+    req2 = CommandRequest(text="Funds Flow dikhao", request_id="q" * 32)
+    await br.route(db, principal, req2)
+    grp_mock.assert_awaited_once_with("org-1", "c" * 32)
+    assert next(iter(rows_by_id.values())).telemetry["path"] == "model"

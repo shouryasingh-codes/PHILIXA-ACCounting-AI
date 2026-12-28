@@ -270,5 +270,26 @@ async function flush(){for(let i=0;i<150;i++)await Promise.resolve();}
   await retryErrBtn.listeners.click();await flush();
   assert.equal(retryErrBtn.disabled,false,'Retry button re-enables cleanly on HTTP error');
   assert.equal(retryErrPage.get('businessVoiceStatus').textContent,'Retry unavailable; reload chat.','HTTP error displays cleanly without unhandled rejection');
+  // CL-3 B-12: duplicate "New chat" reuse & sidebar filtering
+  {
+    const prevCounter=chatCounter;
+    const emptyChat={id:'e'.repeat(32),title:'New chat',revision:0,messages:[],user_id:scope.user_id,organization_id:scope.organization_id,session_id:scope.session_id};
+    conversations.set(emptyChat.id,emptyChat);
+    const dupPage=page(emptyTabStorage);await flush();
+    const sidebarTitles=dupPage.get('businessChatList').children.map(r=>r.children?.[0]?.textContent||'');
+    assert.equal(sidebarTitles.filter(t=>t==='New chat').length,1,'only active empty New chat shown');
+    dupPage.get('businessInput').value='First question in empty chat';
+    dupPage.get('businessComposer').listeners.submit({preventDefault(){}});await flush();
+    assert.equal(chatCounter,prevCounter,'reused existing revision=0 New chat without POSTing a duplicate');
+    conversations.delete(emptyChat.id);
+  }
+  // CL-3 B-11: displayTextFor warehouse_rls summary text
+  {
+    setServerMessages([{role:'assistant',text:'raw',data:{stock_results:[{company:'Philixa Test',status:'all',data_source:'warehouse_rls',items:[{item:'Cement',quantity:'25',unit:'bags'}]}]}}]);
+    const whChat=page(emptyTabStorage);await flush();
+    const msgTxt=whChat.get('businessMessages').children[0].querySelector('.business-message-text').textContent;
+    assert.match(msgTxt,/synced Tally warehouse/);
+    assert.doesNotMatch(msgTxt,/live Tally/);
+  }
   console.log('PASS: chat restore/scope safety plus task creation/resume identity and status-only task polling');
 })().catch(e=>{console.error(e);process.exitCode=1;});

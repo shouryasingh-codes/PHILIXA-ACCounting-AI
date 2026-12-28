@@ -143,6 +143,95 @@ async function flush(){for(let i=0;i<12;i++)await Promise.resolve();}
   const reportPanel=reportTools.children[0];
   assert.equal(reportPanel.children[1].textContent,'Purchase register — monthly summary');
   assert.equal(reportPanel.children[2].textContent,'Date range: 01-10-2026 to 02-10-2026');
+  const truncTools=new Node();
+  const truncRows=Array.from({length:20},(_,i)=>['Vendor '+(i+1),'B-'+(i+1),'₹1,000.00']);
+  window.renderBusinessTally(truncTools,{analytics_report:{title:'Bills & Receivables/Payables',company:'Philixa Test',synced_at:'2026-12-28T09:00:00Z',alter_id:38,total_rows:25,truncated:true,period:'As of 2026-12-28 (IST)',columns:['Party','Bill Ref','Total Amount'],rows:truncRows,note:'Showing 20 of 25 matching rows.'}},callbacks);
+  const truncText=n=>[n.textContent||'',...(n.children||[]).map(truncText)].join(' ');
+  const truncFlat=truncText(truncTools);
+  assert.match(truncFlat,/Showing 20 of 25 rows — truncated/);
+  assert.doesNotMatch(truncFlat,/Showing 20 of 20 rows/);
+  assert.match(truncFlat,/Date range: As of 2026-12-28 \(IST\)/);
+  // CL-2 B-09: polling resilience on 503/network vs 401 stop + recovery on business-auth-ready
+  {
+    const pNodes=new Map(),pIntervals=[],winEvents={};
+    const pNode=id=>{if(!pNodes.has(id))pNodes.set(id,new Node());return pNodes.get(id);};
+    const pDoc={hidden:false,body:new Node(),getElementById:pNode,addEventListener(){},createElement:()=>new Node()};
+    let pollResp=async()=>({ok:true,status:200,json:async()=>({paired:true,online:true,connection_state:'live_available',can_configure:true,companies:[]})});
+    const pWin={addEventListener:(k,fn)=>winEvents[k]=fn,fetchWithAuth:(...a)=>pollResp(...a)};
+    vm.runInNewContext(fs.readFileSync('app/web/business-tally.js','utf8'),{window:pWin,document:pDoc,MutationObserver:class{observe(){}},setInterval:fn=>pIntervals.push(fn),setTimeout(){},URL,Date,FormData:class{}});
+    await flush();
+    assert.match(pNode('businessConnectionTop').lastChild.textContent,/Live available/);
+    // First transient 503 keeps Live available (anti-flap) and does NOT stop polling
+    pollResp=async()=>({ok:false,status:503,json:async()=>({detail:'Service unavailable'})});
+    await pIntervals[0]();await flush();
+    assert.match(pNode('businessConnectionTop').lastChild.textContent,/Live available/);
+    // Second consecutive 503 degrades badge, still does NOT stop polling
+    await pIntervals[0]();await flush();
+    assert.match(pNode('businessConnectionTop').lastChild.textContent,/Connection status unavailable/);
+    // Recovery on next tick
+    pollResp=async()=>({ok:true,status:200,json:async()=>({paired:true,online:true,connection_state:'live_available',can_configure:true,companies:[]})});
+    await pIntervals[0]();await flush();
+    assert.match(pNode('businessConnectionTop').lastChild.textContent,/Live available/);
+    // Authoritative 401 stops background polling until business-auth-ready fires
+    let callsAfter401=0;
+    pollResp=async()=>({ok:false,status:401,json:async()=>({detail:'Unauthorized'})});
+    await pIntervals[0]();await flush();
+    assert.match(pNode('businessConnectionTop').lastChild.textContent,/Sign in required/);
+    pollResp=async()=>{callsAfter401++;return {ok:true,status:200,json:async()=>({paired:true,online:true,connection_state:'live_available',can_configure:true,companies:[]})};};
+    await pIntervals[0]();await flush();
+    assert.equal(callsAfter401,0,'401 must pause background polling');
+    winEvents['business-auth-ready']();await flush();
+    assert.equal(callsAfter401,1,'business-auth-ready resumes polling');
+  }
+  // CL-2 B-09: real fetchWithAuth slice from app/web/app.js
+  {
+    const appSrc=fs.readFileSync('app/web/app.js','utf8');
+    const start=appSrc.indexOf('// --- Single-Flight Refresh Queue ---');
+    const end=appSrc.indexOf('// Expose globally for other modules');
+    assert(start>0&&end>start,'app.js fetchWithAuth slice markers must exist');
+    const slice=appSrc.slice(start,end);
+    const runAuthHarness=({initialStorage={},hasLocks=true,fetchImpl})=>{
+      const store=new Map(Object.entries(initialStorage));
+      let expired=0,lockCalls=0;
+      const ctx={
+        authState:{csrfToken:'csrf-1',status:'authenticated'},
+        document:{cookie:'csrf_token=csrf-1'},
+        localStorage:{getItem:k=>store.get(k)??null,setItem:(k,v)=>store.set(k,String(v)),removeItem:k=>store.delete(k)},
+        navigator:hasLocks?{locks:{request:async(_name,fn)=>{lockCalls++;return fn();}}}:{},
+        Headers,Date,console,
+        handleSessionExpired:()=>{expired++;},
+        fetch:fetchImpl,
+      };
+      vm.runInNewContext(slice,ctx);
+      return {ctx,store,getExpired:()=>expired,getLockCalls:()=>lockCalls};
+    };
+    // 1. Transient network error on /auth/refresh does NOT log user out
+    const net=runAuthHarness({fetchImpl:async url=>{if(url.includes('/auth/refresh'))throw new TypeError('Failed to fetch');return {status:401,ok:false,clone:()=>({json:async()=>({})})};}});
+    await assert.rejects(()=>net.ctx.fetchWithAuth('/api/v1/integrations/tally/helper/status'),/Failed to fetch/);
+    assert.equal(net.getExpired(),0,'network blip must not expire session');
+    // 2. Transient 503 on /auth/refresh does NOT log user out
+    const srv=runAuthHarness({fetchImpl:async url=>({status:url.includes('/auth/refresh')?503:401,ok:false,clone:()=>({json:async()=>({})})})});
+    await assert.rejects(()=>srv.ctx.fetchWithAuth('/api/v1/integrations/tally/helper/status'),/Temporary auth service error \(503\)/);
+    assert.equal(srv.getExpired(),0,'503 refresh must not expire session');
+    // 3. Authoritative 401 on /auth/refresh calls handleSessionExpired exactly once
+    const exp=runAuthHarness({fetchImpl:async url=>({status:401,ok:false,clone:()=>({json:async()=>({})})})});
+    await assert.rejects(()=>exp.ctx.fetchWithAuth('/api/v1/integrations/tally/helper/status'),err=>err.status===401&&/Session expired/.test(err.message));
+    assert.equal(exp.getExpired(),1,'401 refresh must expire session once');
+    // 4. Cross-tab recent refresh (<5s) skips duplicate /auth/refresh POST under navigator.locks
+    let refreshPosts=0,statusHits=0;
+    const dedup=runAuthHarness({
+      initialStorage:{'philixa:auth:refreshed_at':String(Date.now())},
+      fetchImpl:async url=>{
+        if(url.includes('/auth/refresh')){refreshPosts++;return {status:200,ok:true,json:async()=>({})};}
+        statusHits++;return {status:statusHits===1?401:200,ok:statusHits>1,clone:()=>({json:async()=>({})})};
+      },
+    });
+    const replayRes=await dedup.ctx.fetchWithAuth('/api/v1/integrations/tally/helper/status');
+    assert.equal(replayRes.status,200);
+    assert.equal(dedup.getLockCalls(),1);
+    assert.equal(refreshPosts,0,'recent cross-tab refresh must skip duplicate POST');
+    assert.equal(statusHits,2);
+  }
   const proposalTools=new Node(),proposalButtons=[];
   const proposalData={draft_id:'draft-test',evidence_version:'evidence-test',purchase_assistant:{draft_id:'draft-test',revision:4,choices:[]},
     proposal:{company:'Test company',content:{party_name:'Supplier',lines:[{item_name:'Cement',quantity:'50',unit:'bags',rate:null}]},totals:{},provenance:{},can_prepare_preview:false},
@@ -218,6 +307,93 @@ async function flush(){for(let i=0;i<12;i++)await Promise.resolve();}
   assert.equal(unitRequests.length,1);
   assert.deepEqual(unitRequests[0].item_units,{'0':'Nos'});
   assert.equal(unitResult.preview.token,'item-action');
+  // CL-3 B-11: store_migration_optional keeps Live available + legacy note; MCP cached pill; warehouse_rls stock pill/summary
+  {
+    window.fetchWithAuth=beforeSetup;
+    status={...status,online:true,connection_state:'live_available',store_migration_optional:true,
+      distribution:{channel:'store',url:'https://apps.microsoft.com/detail/9ABCDEFGHIJK'},
+      diagnostics:{package_kind:'legacy',startup_configured:true,tally_state:'available'}};
+    node('businessConnections').open=true;
+    await intervals[0]();await flush();
+    assert.match(node('businessConnectionTop').lastChild.textContent,/Live available/);
+    assert.doesNotMatch(node('businessConnectionTop').lastChild.textContent,/Update required/);
+    assert.match(node('businessConnectionTop').title,/Legacy installer — Microsoft Store update optional/);
+    assert.match(node('tallyReadStatus').textContent,/Legacy installer — Store update optional/);
+    const cachedTools=new Node();
+    window.renderBusinessTally(cachedTools,{cache_hit:true,mcp_report:{title:'Funds flow',company:'Philixa Test',read_at:'2026-12-28T09:00:00Z',total_rows:1,columns:['Month','Net flow'],rows:[['November','₹1.00 Dr']]}},callbacks);
+    assert.match(walk(cachedTools).map(n=>n.textContent||'').join(' '),/Live read \(cached\)/);
+    const whTools=new Node(),whMsg=new Node();
+    window.renderBusinessTally(whTools,{stock_results:[{company:'Philixa Test',status:'all',data_source:'warehouse_rls',synced_at:'2026-12-28T09:00:00Z',items:[{item:'Cement',quantity:'25',unit:'bags',raw_quantity:'25 bags'}]}]},{...callbacks,renderMessageText:t=>{whMsg.textContent=t;}});
+    const whFlat=walk(whTools).map(n=>n.textContent||'').join(' ');
+    assert.match(whFlat,/Warehouse/);
+    assert.match(whFlat,/Warehouse synced/);
+    assert.doesNotMatch(whFlat,/Live read/);
+    assert.match(whMsg.textContent,/synced Tally warehouse/);
+    assert.doesNotMatch(whMsg.textContent,/live Tally/);
+  }
+  // CL-3 B-12: hide Ref GUID in UI table (retained in CSV), apply .is-num to currency cells, render summary_rows in tfoot
+  {
+    const lvTools=new Node();
+    const origCreate=URL.createObjectURL,origRevoke=URL.revokeObjectURL;
+    let capturedBlobText='';
+    const OrigBlob=global.Blob;
+    class FakeBlob{constructor(parts){this.parts=parts;capturedBlobText=parts.join('');}}
+    URL.createObjectURL=()=>'blob:test';URL.revokeObjectURL=()=>{};
+    const gsiCtx={window:{fetchWithAuth:beforeSetup},document,MutationObserver:class{observe(){}},setInterval(){},setTimeout(){},URL,Date,FormData:class{},Blob:FakeBlob};
+    vm.runInNewContext(fs.readFileSync('app/web/business-tally.js','utf8'),gsiCtx);
+    let csvBtn=null;
+    gsiCtx.window.renderBusinessTally(lvTools,{mcp_report:{title:'Ledger transactions',company:'Philixa Test',read_at:'2026-12-28T09:00:00Z',total_rows:1,columns:['Date','Particulars','Amount (Dr/Cr)','Ref GUID'],rows:[['02-11-2026','Purchases','₹3,84,798.00 Cr','guid-secret-1']],summary_rows:[['','Closing Balance','₹3,84,798.00 Cr','']]}},{...callbacks,toolButton:(parent,label,fn)=>{const b=new Node();b.textContent=label;b.click=fn;parent.append(b);if(label==='Download CSV')csvBtn=fn;}});
+    const allNodes=walk(lvTools);
+    const headers=allNodes.filter(n=>n.scope==='col').map(n=>n.textContent);
+    assert.deepEqual(headers,['Date','Particulars','Amount (Dr/Cr)'],'Ref GUID hidden on screen');
+    const amtCell=allNodes.find(n=>n.textContent==='₹3,84,798.00 Cr');
+    assert.equal(amtCell.className,'is-num','currency cell gets is-num nowrap class');
+    assert.ok(allNodes.some(n=>n.textContent==='Closing Balance'),'summary_rows rendered in tfoot');
+    csvBtn();
+    assert.match(capturedBlobText,/Ref GUID/,'Ref GUID retained in CSV export');
+    assert.match(capturedBlobText,/guid-secret-1/);
+    assert.match(capturedBlobText,/Closing Balance/);
+    URL.createObjectURL=origCreate;URL.revokeObjectURL=origRevoke;
+    if(OrigBlob)global.Blob=OrigBlob;
+  }
+  // CL-3 B-14: real guarded initGoogleSignIn slice from app/web/app.js
+  {
+    const appSrc=fs.readFileSync('app/web/app.js','utf8');
+    const start=appSrc.indexOf('// --- Guarded Google GSI Init ---');
+    const end=appSrc.indexOf('// --- End Guarded Google GSI Init ---');
+    assert(start>0&&end>start,'app.js initGoogleSignIn slice markers must exist');
+    const slice=appSrc.slice(start,end);
+    const makeGsiCtx=({hidden=false,googleObj=undefined})=>{
+      const container={dataset:{clientId:'cid-123'}};
+      const ctx={
+        els:{authModal:{classList:{contains:()=>hidden}}},
+        document:{getElementById:id=>id==='googleSignInContainer'?container:null,querySelector:()=>null},
+        window:{google:googleObj},
+        handleGoogleCredentialResponse(){},
+      };
+      vm.runInNewContext(slice,ctx);
+      return {ctx,container};
+    };
+    // Missing window.google -> no throw, returns false
+    const missing=makeGsiCtx({googleObj:undefined});
+    assert.equal(missing.ctx.initGoogleSignIn(),false);
+    // Auth modal hidden -> skips GSI even when loaded
+    let initCalls=0,renderCalls=0;
+    const loadedG={accounts:{id:{initialize(){initCalls++;},renderButton(){renderCalls++;}}}};
+    const hiddenCtx=makeGsiCtx({hidden:true,googleObj:loadedG});
+    assert.equal(hiddenCtx.ctx.initGoogleSignIn(),false);
+    assert.equal(initCalls,0);
+    // Google GSI throwing TypeError ("reading 'P'") -> swallowed safely
+    const throwing=makeGsiCtx({googleObj:{accounts:{id:{initialize(){throw new TypeError("Cannot read properties of undefined (reading 'P')");},renderButton(){}}}}});
+    assert.equal(throwing.ctx.initGoogleSignIn(),false);
+    // Valid GSI renders exactly once
+    const ok=makeGsiCtx({googleObj:loadedG});
+    assert.equal(ok.ctx.initGoogleSignIn(),true);
+    assert.equal(ok.ctx.initGoogleSignIn(),true);
+    assert.equal(initCalls,1);
+    assert.equal(renderCalls,1);
+    assert.equal(ok.container.dataset.gsiRendered,'1');
+  }
   console.log('PASS: setup, scoped master preview without AI/approval, reports, grouped facts and evidence-bound acceptance');
 })().catch(error=>{console.error(error);process.exitCode=1;});
 

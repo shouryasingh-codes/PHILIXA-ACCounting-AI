@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import os
+import time
 from fastapi import HTTPException
 from app.core.redis import get_redis_client
 from app.models.tally import TallyDevice
@@ -88,6 +89,7 @@ async def read_report(db, principal, parsed):
 
     cache_key = None
     wm = None
+    cache_ms = 0
     if os.getenv('PHILIXA_MCP_CACHE_ENABLED', '1') == '1' and hasattr(db, 'get'):
         try:
             wm = await db.get(TallySyncWatermark, company.id, populate_existing=True)
@@ -104,12 +106,14 @@ async def read_report(db, principal, parsed):
             )
             redis = None
             cached_raw = None
+            t_cache = time.monotonic()
             try:
                 redis = await get_redis_client()
                 cached_raw = await redis.get(cache_key)
             except Exception:
                 cached_raw = None
             finally:
+                cache_ms = round((time.monotonic() - t_cache) * 1000)
                 if redis is not None:
                     try:
                         await redis.aclose()
@@ -128,14 +132,17 @@ async def read_report(db, principal, parsed):
                         'mcp_report': cached_view,
                         'capability': 'read_result',
                         'cache_hit': True,
+                        'timing': {'cache_ms': cache_ms, 'mcp_ms': 0},
                     }
 
+    t_mcp = time.monotonic()
     try:
         data=await request_job(device,'mcp_read',company=company.name,identity=company.identity,
                                tool=parsed.mcp_tool,arguments=arguments)
     except TallyError as exc:
         logger.warning('tally_mcp_read_failed company=%s tool=%s reason=%s', company.id, parsed.mcp_tool, str(exc)[:200])
         return {'response':'MCP report unavailable; no live result verified.', 'capability':'unavailable'}
+    mcp_ms = round((time.monotonic() - t_mcp) * 1000)
     await _assert_live_actor_authorized(db, principal, parsed, company, device, original)
     if not isinstance(data,dict) or any(data.get(k)!=v for k,v in
         {'company':company.name,'identity':company.identity,'tool':parsed.mcp_tool,'commit':PIN,'backend':'mcp'}.items()):
@@ -180,7 +187,8 @@ async def read_report(db, principal, parsed):
                 except Exception:
                     pass
     return {'response':f'{view["title"]} — {company.name}. Tally se live read.',
-            'mcp_report':view, 'capability':'read_result'}
+            'mcp_report':view, 'capability':'read_result',
+            'timing': {'cache_ms': cache_ms, 'mcp_ms': mcp_ms}}
 
 async def prepare_write(db,principal,parsed,action=None):
     """Persist typed requests without pretending unverified builders are executable."""

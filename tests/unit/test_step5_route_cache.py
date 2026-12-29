@@ -416,3 +416,145 @@ def test_business_router_releases_pre_dispatch_lock_on_cancelled_error(monkeypat
     assert row.telemetry['failure_type'] == 'CancelledError'
     assert row.result['issues'][0]['code'] == 'routing_cancelled'
     assert db.commits >= 2
+
+
+def test_perf_cl2_route_cache_read_skips_assert_fresh_and_intermediate_commit(monkeypatch):
+    monkeypatch.setenv('PHILIXA_ROUTE_CACHE_ENABLED', '1')
+    monkeypatch.setenv('PHILIXA_INTENT_ROUTER', '1')
+    monkeypatch.setenv('PHILIXA_INTENT_ROUTER_ENABLED', '1')
+    monkeypatch.setenv('PHILIXA_INTENT_ROUTER_MODEL_AVAILABLE', '1')
+
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(route_cache, 'get_redis_client', AsyncMock(return_value=fake_redis))
+
+    from app.ai import engine_manager
+
+    monkeypatch.setattr(engine_manager, 'get_active_engine', AsyncMock(return_value='gemini'))
+    monkeypatch.setattr(business_router, 'context_for', AsyncMock(return_value=_base_context()))
+    assert_fresh_mock = AsyncMock()
+    monkeypatch.setattr(business_router, 'assert_fresh', assert_fresh_mock)
+    dispatch_payload = {
+        'status': 'completed',
+        'response': 'GST breakup ready',
+        'response_kind': 'domain_read',
+        'period': {'from_date': '2026-12-01', 'to_date': '2026-12-16'},
+    }
+    monkeypatch.setattr(business_router, 'dispatch', AsyncMock(return_value=dispatch_payload))
+    monkeypatch.setattr(business_router, 'fast_route', lambda *a, **kw: None)
+
+    async def fake_reserve(db, row):
+        row.status = 'classifying'
+        row.telemetry = {**row.telemetry, 'model_attempts': 1}
+
+    monkeypatch.setattr(business_router, 'reserve_model', fake_reserve)
+    monkeypatch.setattr(
+        intent_router_model,
+        'classify',
+        AsyncMock(return_value=(_analytics_read_decision(), {'provider': 'gemini'})),
+    )
+
+    principal = SimpleNamespace(organization_id='org-1', user_id='user-1', role='owner', session_id='sess-1')
+
+    # Turn 1: cold model miss -> assert_fresh runs once, 3 commits (insert + dispatching + completed)
+    db1 = _FakeRouteDB()
+    res1 = asyncio.run(business_router.route(db1, principal, _make_request('GST rate wise purchase breakup dikhao', request_id='req-perfcl2-turn-0001')))
+    assert res1['status'] == 'completed'
+    assert db1.rows[-1].telemetry['path'] == 'model'
+    assert assert_fresh_mock.await_count == 1
+    assert db1.commits == 3
+
+    # Turn 2: warm L1 route_cache hit -> assert_fresh skipped, intermediate commit skipped (2 commits total)
+    db2 = _FakeRouteDB()
+    res2 = asyncio.run(business_router.route(db2, principal, _make_request('GST rate wise purchase breakup dikhao', request_id='req-perfcl2-turn-0002')))
+    assert res2['status'] == 'completed'
+    assert db2.rows[-1].telemetry['path'] == 'route_cache'
+    assert db2.rows[-1].telemetry['route_cache_hit'] is True
+    assert db2.rows[-1].telemetry['llm_ms'] == 0
+    assert assert_fresh_mock.await_count == 1
+    assert db2.commits == 2
+
+    # Differential equivalence between model turn and route_cache hit
+    # (excluding route_id and LLM-only provider telemetry absent on cache hits).
+    omit_keys = {'route_id', 'provider', 'provider_label', 'selected_provider'}
+    res1_eq = {k: v for k, v in res1.items() if k not in omit_keys}
+    res2_eq = {k: v for k, v in res2.items() if k not in omit_keys}
+    assert res1_eq == res2_eq
+    assert 'provider' not in res2
+    assert db1.rows[-1].decision == db2.rows[-1].decision
+    assert db1.rows[-1].context_data.get('last_read') == db2.rows[-1].context_data.get('last_read')
+
+
+def test_perf_cl2_route_cache_read_dispatch_error_preserves_read_dispatch_failed(monkeypatch):
+    monkeypatch.setenv('PHILIXA_ROUTE_CACHE_ENABLED', '1')
+    monkeypatch.setenv('PHILIXA_INTENT_ROUTER', '1')
+    monkeypatch.setenv('PHILIXA_INTENT_ROUTER_ENABLED', '1')
+
+    fake_redis = _FakeRedis()
+    monkeypatch.setattr(route_cache, 'get_redis_client', AsyncMock(return_value=fake_redis))
+    req = _make_request('GST rate wise purchase breakup dikhao', request_id='req-perfcl2-err-0001')
+    ctx = _base_context()
+    assert asyncio.run(route_cache.store_cached_route('org-1', req, ctx, _analytics_read_decision())) is True
+
+    monkeypatch.setattr(business_router, 'context_for', AsyncMock(return_value=ctx))
+    monkeypatch.setattr(business_router, 'fast_route', lambda *a, **kw: None)
+    monkeypatch.setattr(business_router, 'assert_fresh', AsyncMock())
+    monkeypatch.setattr(business_router, 'dispatch', AsyncMock(side_effect=RuntimeError('simulated read failure')))
+
+    principal = SimpleNamespace(organization_id='org-1', user_id='user-1', role='owner', session_id='sess-1')
+    db = _FakeRouteDB()
+    res = asyncio.run(business_router.route(db, principal, req))
+
+    assert res['status'] == 'needs_input'
+    assert res['issues'][0]['code'] == 'read_dispatch_failed'
+    assert res['can_retry_routing'] is True
+    assert db.rows[-1].status == 'failed'
+    assert db.rows[-1].decision['handler'] == 'domain_read'
+
+
+def test_perf_cl2_deterministic_read_keeps_principal_check_and_writes_stay_strict(monkeypatch):
+    from fastapi import HTTPException
+    from app.jobs import task_agent_jobs
+
+    monkeypatch.setenv('PHILIXA_ROUTE_CACHE_ENABLED', '0')
+    monkeypatch.setenv('PHILIXA_INTENT_ROUTER_ENABLED', '1')
+
+    assert_fresh_mock = AsyncMock()
+    monkeypatch.setattr(business_router, 'assert_fresh', assert_fresh_mock)
+    monkeypatch.setattr(business_router, 'dispatch', AsyncMock(return_value={'status': 'completed', 'response': 'Namaste!'}))
+
+    # (a) Deterministic greeting 'hi' -> skips full assert_fresh & intermediate commit, still calls principal_for
+    principal = SimpleNamespace(organization_id='org-1', user_id='user-1', role='owner', session_id='sess-1')
+    principal_ok = AsyncMock(return_value=principal)
+    monkeypatch.setattr(task_agent_jobs, 'principal_for', principal_ok)
+    monkeypatch.setattr(business_router, 'context_for', AsyncMock(return_value=_base_context()))
+
+    db_hi = _FakeRouteDB()
+    res_hi = asyncio.run(business_router.route(db_hi, principal, _make_request('hi', request_id='req-perfcl2-hi-0001')))
+    assert res_hi['status'] == 'completed'
+    assert db_hi.rows[-1].telemetry['path'] == 'deterministic'
+    assert principal_ok.await_count == 1
+    assert assert_fresh_mock.await_count == 0
+    assert db_hi.commits == 2
+
+    # (b) Revoked authority on deterministic 'hi' still fails closed with HTTP 403
+    monkeypatch.setattr(task_agent_jobs, 'principal_for', AsyncMock(side_effect=HTTPException(403, 'revoked')))
+    db_rev = _FakeRouteDB()
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(business_router.route(db_rev, principal, _make_request('hi', request_id='req-perfcl2-hi-0002')))
+    assert exc_info.value.status_code == 403
+
+    # (c) Deterministic continuation write -> STILL runs full assert_fresh twice + intermediate commit
+    monkeypatch.setattr(task_agent_jobs, 'principal_for', AsyncMock(return_value=principal))
+    write_ctx = _base_context(
+        task_id='a' * 32,
+        task_revision=1,
+        can_continue=True,
+        focused=True,
+        choices=['Sharma Traders'],
+    )
+    monkeypatch.setattr(business_router, 'context_for', AsyncMock(return_value=write_ctx))
+    db_wr = _FakeRouteDB()
+    res_wr = asyncio.run(business_router.route(db_wr, principal, _make_request('Sharma Traders', request_id='req-perfcl2-wr-0001')))
+    assert res_wr['status'] == 'completed'
+    assert assert_fresh_mock.await_count == 2
+    assert db_wr.commits == 4

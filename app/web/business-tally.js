@@ -396,10 +396,11 @@
       if(isAnalytics){
         const syncedLabel=report.synced_at?new Date(report.synced_at).toLocaleString():'synced';
         const alterLabel=report.alter_id!=null?` · AlterID #${report.alter_id}`:'';
+        const staleTag=(report.stale||data.stale)?'stale · ':'';
         const loadedCount=(report.rows||[]).length;
         const trueTotalCount=Number.isFinite(Number(report.total_rows))&&Number(report.total_rows)>loadedCount?Number(report.total_rows):loadedCount;
         const rowMeta=(Boolean(report.truncated)||trueTotalCount>loadedCount)?`Showing ${loadedCount} of ${fmtRows(trueTotalCount)} — truncated`:fmtRows(trueTotalCount);
-        info.textContent=`${report.company} · Warehouse (${syncedLabel}${alterLabel}) · ${rowMeta}`;
+        info.textContent=`${report.company} · Warehouse (${staleTag}${syncedLabel}${alterLabel}) · ${rowMeta}`;
       }else{
         const isCached=Boolean(data.cache_hit||report.cache_hit);
         info.textContent=`${report.company} · Live read${isCached?' (cached)':''} ${new Date(report.read_at).toLocaleString()} · ${fmtRows(report.total_rows)}`;
@@ -507,7 +508,7 @@
           const pill=document.createElement('span');
           const pillCls=r.data_source==='warehouse_rls'?'is-warehouse':r.data_source==='saved'?'is-saved':'is-live';
           pill.className='business-stock-pill '+pillCls;
-          pill.textContent=r.data_source==='warehouse_rls'?'Warehouse':r.data_source==='saved'?'Saved snapshot':'Live Tally';
+          pill.textContent=r.data_source==='warehouse_rls'?(r.stale?'Warehouse (stale)':'Warehouse'):r.data_source==='saved'?'Saved snapshot':'Live Tally';
           titleWrap.append(pill);
         }
         if(r.status==='all'&&r.items?.length){
@@ -522,7 +523,7 @@
         if(r.read_at||r.last_synced_at||r.synced_at){
           const ts=document.createElement('span');
           ts.className='business-stock-time';
-          const tsLabel=r.data_source==='warehouse_rls'?'Warehouse synced':r.data_source==='saved'?'Last synced':'Live read';
+          const tsLabel=r.data_source==='warehouse_rls'?(r.stale?'Warehouse synced (stale)':'Warehouse synced'):r.data_source==='saved'?'Last synced':'Live read';
           ts.textContent=`${tsLabel} · ${new Date(r.synced_at||r.last_synced_at||r.read_at).toLocaleString()}`;
           metaWrap.append(ts);
         }
@@ -623,13 +624,16 @@
         const partial=results.some(r=>r.status==='unavailable'||r.status==='ambiguous');
         const hasSaved=results.some(r=>r.data_source==='saved');
         const hasWarehouse=results.some(r=>r.data_source==='warehouse_rls');
+        const hasStaleWarehouse=results.some(r=>r.data_source==='warehouse_rls'&&r.stale);
         const summary=partial
           ?`Verified companies mein **${totalItems} stock items** mile — kuch companies verify nahi ho payin; details neeche hain:`
           :hasSaved
             ?`Aapke Tally mein **${totalItems} stock items** hain (last synced data ke saath) — neeche puri list dekh sakte hain:`
-            :hasWarehouse
-              ?`Aapke synced Tally warehouse mein **${totalItems} stock items** hain — neeche closing stock ke saath puri list hai:`
-              :`Aapke live Tally mein **${totalItems} stock items** mile — neeche closing stock ke saath puri list hai:`;
+            :hasStaleWarehouse
+              ?`Aapke last synced Tally warehouse mein **${totalItems} stock items** hain (stale — background refresh chal raha hai; exact sync time neeche hai):`
+              :hasWarehouse
+                ?`Aapke synced Tally warehouse mein **${totalItems} stock items** hain — neeche closing stock ke saath puri list hai:`
+                :`Aapke live Tally mein **${totalItems} stock items** mile — neeche closing stock ke saath puri list hai:`;
         renderMessageText(summary);
       }
     }

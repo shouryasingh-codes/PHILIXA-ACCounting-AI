@@ -1,8 +1,10 @@
 """One bounded semantic routing request through the shared Groq ledger."""
 import asyncio
 import json
+import logging
 import os
 import re
+import time
 from typing import Literal, get_args
 from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -15,6 +17,8 @@ from app.services.purchase.purchase_message import Mention
 from app.services.routing.assistant_capabilities import conversation_capabilities
 
 from app.ai.prompts_intent_router import SYSTEM
+
+logger = logging.getLogger(__name__)
 
 
 class SupplierQuestion(BaseModel):
@@ -331,6 +335,59 @@ def routing_schema():
     return schema
 
 
+def groq_routing_schema():
+    """Flat strict:true JSON schema for Groq openai/gpt-oss-20b constrained decoding."""
+    base = routing_schema()
+    defs = base.get('$defs', {})
+    strip_keys = {'$defs', 'minimum', 'maximum', 'exclusiveMinimum', 'exclusiveMaximum', 'multipleOf', 'format'}
+
+    def _flatten(node, trail=()):
+        if isinstance(node, list):
+            return [_flatten(v, trail) for v in node]
+        if not isinstance(node, dict):
+            return node
+        if '$ref' in node:
+            ref = node['$ref']
+            if not ref.startswith('#/$defs/') or ref in trail or ref[8:] not in defs:
+                raise ValueError(f'Unsupported schema ref: {ref}')
+            merged = {**defs[ref[8:]], **{k: v for k, v in node.items() if k != '$ref'}}
+            return _flatten(merged, (*trail, ref))
+        out = {k: _flatten(v, trail) for k, v in node.items() if k not in strip_keys}
+        any_of = out.get('anyOf')
+        if isinstance(any_of, list) and len(any_of) == 2:
+            null_idx = next(
+                (i for i, branch in enumerate(any_of) if isinstance(branch, dict) and branch.get('type') == 'null' and len(branch) == 1),
+                None,
+            )
+            if null_idx is not None:
+                other = any_of[1 - null_idx]
+                if isinstance(other, dict) and 'type' in other:
+                    collapsed = {k: v for k, v in other.items()}
+                    t_other = collapsed['type']
+                    if isinstance(t_other, list):
+                        collapsed['type'] = t_other if 'null' in t_other else [*t_other, 'null']
+                    elif isinstance(t_other, str):
+                        collapsed['type'] = [t_other, 'null']
+                    if isinstance(collapsed.get('enum'), list) and None not in collapsed['enum']:
+                        collapsed['enum'] = [*collapsed['enum'], None]
+                    for k, v in out.items():
+                        if k != 'anyOf':
+                            collapsed[k] = v
+                    out = collapsed
+        t_val = out.get('type')
+        if t_val == 'array':
+            out['type'] = ['array', 'null']
+        elif t_val == 'boolean':
+            out['type'] = ['boolean', 'null']
+        is_obj = out.get('type') == 'object' or (isinstance(out.get('type'), list) and 'object' in out.get('type'))
+        if is_obj and isinstance(out.get('properties'), dict):
+            out['additionalProperties'] = False
+            out['required'] = list(out['properties'])
+        return out
+
+    return _flatten(base)
+
+
 def _compact_context(context: dict) -> dict:
     """Strip empty keys and cap recent history before sending to routing LLM."""
     if not isinstance(context, dict):
@@ -358,7 +415,7 @@ def _compact_context(context: dict) -> dict:
 
 
 def payload(message,context):
-    schema=routing_schema()
+    schema=groq_routing_schema()
     return dict(model='openai/gpt-oss-20b',temperature=0,reasoning_effort='low',max_completion_tokens=1024,
         messages=[{'role':'system','content':SYSTEM},
                   {'role':'user','content':json.dumps({'product_capabilities':conversation_capabilities(),'context':_compact_context(context),'current_message':message},ensure_ascii=False)}],
@@ -380,7 +437,27 @@ async def _classify_gemini(message, context, *, timeout_seconds=12):
     return content, {'usage': usage}
 
 
-async def _classify_groq(message, context, route_id, settings):
+def _groq_failover_timeout() -> int:
+    try:
+        raw = int(os.getenv('PHILIXA_ROUTER_GROQ_FAILOVER_TIMEOUT_SECONDS', '5') or '5')
+    except ValueError:
+        raw = 5
+    return max(2, min(7, raw))
+
+
+def _groq_total_budget() -> float:
+    try:
+        raw = float(os.getenv('PHILIXA_ROUTER_GROQ_TOTAL_BUDGET_SECONDS', '12') or '12')
+    except ValueError:
+        raw = 12.0
+    return max(6.0, min(18.0, raw))
+
+
+def _failover_gemini_timeout(started: float) -> float:
+    return max(4.0, min(8.0, _groq_total_budget() - (time.monotonic() - started)))
+
+
+async def _classify_groq(message, context, route_id, settings, *, timeout_seconds=7):
     provider=GroqProvider(settings)
     key=settings.ai_api_key or settings.groq_api_key
     if not key or not groq_gateway.enabled() or urlparse(provider.base_url).hostname!='api.groq.com':
@@ -392,8 +469,17 @@ async def _classify_groq(message, context, route_id, settings):
     try:
         with groq_gateway.context(task_id=route_id,route_version=VERSION):
             data=await asyncio.wait_for(asyncio.to_thread(_post_json,provider.base_url,body,
-                {'Authorization':'Bearer '+key},timeout_seconds=7,max_attempts=1),timeout=8)
+                {'Authorization':'Bearer '+key},timeout_seconds=timeout_seconds,max_attempts=1),timeout=timeout_seconds+1)
     except AIExtractionError as exc:
+        status = getattr(exc, 'status_code', None) or getattr(exc.__cause__, 'code', None)
+        provider_code = getattr(exc, 'provider_code', None)
+        structure = getattr(exc, 'output_structure', None)
+        logger.warning(
+            'groq_router_error status=%s provider_code=%s structure=%s',
+            status,
+            provider_code,
+            structure if isinstance(structure, dict) else None,
+        )
         if getattr(exc.__cause__,'code',None)==400 and 'json_validate_failed' in str(exc):
             raise RoutingOutputError([{'field':'provider_output','type':'json_validate_failed'}]) from None
         raise
@@ -409,6 +495,7 @@ async def classify(message,context,route_id):
     engine = await get_active_engine()
     settings=get_settings()
     failover_enabled = os.getenv('PHILIXA_CROSS_PROVIDER_FAILOVER', '1') == '1'
+    started = time.monotonic()
 
     actual_provider = engine
     failover_from = None
@@ -431,7 +518,7 @@ async def classify(message,context,route_id):
                 raise
             f_reason = 'timeout' if isinstance(exc, EngineTimeout) else (f'http_{exc.status}' if exc.status else exc.code)
             try:
-                content, data = await _classify_groq(message, context, route_id, settings)
+                content, data = await _classify_groq(message, context, route_id, settings, timeout_seconds=_groq_failover_timeout())
                 actual_provider = 'groq'
                 failover_from = 'gemini'
                 failover_reason = f_reason
@@ -441,17 +528,18 @@ async def classify(message,context,route_id):
                 setattr(exc, 'failover_reason', f_reason)
                 raise exc from None
     else:
+        has_gemini_failover = failover_enabled and bool(getattr(settings, 'gemini_api_key', ''))
+        groq_timeout = _groq_failover_timeout() if has_gemini_failover else 7
         try:
-            content, data = await _classify_groq(message, context, route_id, settings)
+            content, data = await _classify_groq(message, context, route_id, settings, timeout_seconds=groq_timeout)
         except groq_gateway.QuotaDeferred as exc:
-            can_failover = (failover_enabled
-                and exc.reason in ('minute_quota', 'daily_quota', 'provider_unavailable', 'local_cap', 'provider_uncertain', 'quota_ledger_unavailable')
-                and bool(getattr(settings, 'gemini_api_key', '')))
+            can_failover = (has_gemini_failover
+                and exc.reason in ('minute_quota', 'daily_quota', 'provider_unavailable', 'local_cap', 'provider_uncertain', 'quota_ledger_unavailable'))
             if not can_failover:
                 setattr(exc, 'provider', 'groq')
                 raise
             try:
-                content, data = await _classify_gemini(message, context, timeout_seconds=12)
+                content, data = await _classify_gemini(message, context, timeout_seconds=_failover_gemini_timeout(started))
                 actual_provider = 'gemini'
                 failover_from = 'groq'
                 failover_reason = exc.reason
@@ -461,18 +549,17 @@ async def classify(message,context,route_id):
                 setattr(exc, 'failover_reason', exc.reason)
                 raise exc from None
         except AIExtractionError as exc:
-            status = getattr(exc.__cause__, 'code', None)
+            status = getattr(exc, 'status_code', None) or getattr(exc.__cause__, 'code', None)
             msg_low = str(exc).casefold()
             is_transport = status is None and any(tok in msg_low for tok in ('timed out', 'timeout', 'request failed'))
-            can_failover = (failover_enabled
-                and (status in (400, 429, 500, 502, 503, 504) or is_transport)
-                and bool(getattr(settings, 'gemini_api_key', '')))
+            can_failover = (has_gemini_failover
+                and (status in (400, 429, 500, 502, 503, 504) or is_transport))
             if not can_failover:
                 setattr(exc, 'provider', 'groq')
                 raise
             f_reason = f'http_{status}' if status else ('timeout' if 'timed out' in msg_low or 'timeout' in msg_low else 'provider_error')
             try:
-                content, data = await _classify_gemini(message, context, timeout_seconds=12)
+                content, data = await _classify_gemini(message, context, timeout_seconds=_failover_gemini_timeout(started))
                 actual_provider = 'gemini'
                 failover_from = 'groq'
                 failover_reason = f_reason
@@ -482,11 +569,10 @@ async def classify(message,context,route_id):
                 setattr(exc, 'failover_reason', f_reason)
                 raise exc from None
         except TimeoutError as exc:
-            can_failover = failover_enabled and bool(getattr(settings, 'gemini_api_key', ''))
-            if not can_failover:
+            if not has_gemini_failover:
                 raise EngineTimeout({}, provider='groq') from None
             try:
-                content, data = await _classify_gemini(message, context, timeout_seconds=12)
+                content, data = await _classify_gemini(message, context, timeout_seconds=_failover_gemini_timeout(started))
                 actual_provider = 'gemini'
                 failover_from = 'groq'
                 failover_reason = 'timeout'
@@ -498,11 +584,11 @@ async def classify(message,context,route_id):
         except RoutingNotSent as exc:
             # Fail over ONLY when Groq gateway is disabled/unavailable (not uninitialized tokenizer).
             is_uninit = 'initializing' in str(exc).casefold()
-            can_failover = (not is_uninit) and failover_enabled and bool(getattr(settings, 'gemini_api_key', ''))
+            can_failover = (not is_uninit) and has_gemini_failover
             if not can_failover:
                 raise
             try:
-                content, data = await _classify_gemini(message, context, timeout_seconds=12)
+                content, data = await _classify_gemini(message, context, timeout_seconds=_failover_gemini_timeout(started))
                 actual_provider = 'gemini'
                 failover_from = 'groq'
                 failover_reason = 'provider_unavailable'

@@ -59,6 +59,7 @@ class BillFields(DraftId):
 
 class StockQuery(Empty):
     item_name: str = Field(default='*',min_length=1, max_length=200,description='Exact item/query; * for all stock when no item specified.')
+    live_verify: bool = False
 
 
 class MasterQuery(Empty):
@@ -356,7 +357,7 @@ def registry(db, principal, company_id, state):
         from app.services.routing.business_command_service import ParsedCommand
         from app.services.tally.tally_stock import read_stock
         result=await read_stock(db,principal,ParsedCommand(
-            intent='stock_read',company_id=company_id,company_scope='named',item_name=args['item_name']))
+            intent='stock_read',company_id=company_id,company_scope='named',item_name=args['item_name'],live_verify=bool(args.get('live_verify',False))))
         live=bool(result.get('stock_results') and result.get('data_source')=='live' and not result.get('coverage',{}).get('partial'))
         return ToolResult(status='ok',data=result,verified=live)
 

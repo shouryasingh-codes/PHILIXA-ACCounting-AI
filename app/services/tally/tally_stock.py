@@ -2,10 +2,11 @@
 import asyncio
 import logging
 import os
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo
-from sqlalchemy import select
+from sqlalchemy import select, update
 from app.models.tally import TallyReadCompany, TallyDevice
 from app.services.tally.tally_connector import TallyError, local_operation, decimal
 logger = logging.getLogger(__name__)
@@ -25,6 +26,40 @@ def stock_warehouse_ttl_seconds():
     except ValueError:return 300
 
 
+_STALE_REFRESH_LAST_TRIGGERED: dict[str, float] = {}
+
+
+def stock_warehouse_stale_ttl_seconds():
+    try:return max(0,min(604800,int(os.getenv('PHILIXA_STOCK_WAREHOUSE_STALE_TTL_SECONDS','86400'))))
+    except ValueError:return 86400
+
+
+def _stale_refresh_cooldown_seconds() -> float:
+    try:return max(5.0,min(3600.0,float(os.getenv('PHILIXA_STOCK_STALE_REFRESH_COOLDOWN_SECONDS','60') or '60')))
+    except ValueError:return 60.0
+
+
+async def _trigger_background_stock_refresh(db, company_id: str) -> bool:
+    """Throttled, non-blocking flag requesting tally-worker sync_tick to refresh this company."""
+    if not company_id or not hasattr(db, 'execute'):
+        return False
+    now_mono = time.monotonic()
+    last = _STALE_REFRESH_LAST_TRIGGERED.get(company_id)
+    if last is not None and (now_mono - last) < _stale_refresh_cooldown_seconds():
+        return False
+    try:
+        await db.execute(
+            update(TallyReadCompany)
+            .where(TallyReadCompany.id == company_id, TallyReadCompany.refresh_requested.is_(False))
+            .values(refresh_requested=True)
+        )
+        _STALE_REFRESH_LAST_TRIGGERED[company_id] = now_mono
+        return True
+    except Exception as exc:
+        logger.debug('tally_stock_bg_refresh_trigger_skipped company=%s err_type=%s', company_id, type(exc).__name__)
+        return False
+
+
 def _fmt_stock_qty(val):
     if val is None:
         return None
@@ -34,22 +69,32 @@ def _fmt_stock_qty(val):
     return format(dec.quantize(Decimal('0.0001')).normalize(), 'f')
 
 
-async def _read_warehouse_stock_fast(organization_id: str, company, ttl_seconds: int):
+async def _read_warehouse_stock_fast(
+    organization_id: str,
+    company,
+    ttl_seconds: int,
+    *,
+    stale_ttl_seconds: int | None = None,
+    include_values: bool = False,
+):
     if ttl_seconds <= 0:
         return None
+    stale_ttl = stock_warehouse_stale_ttl_seconds() if stale_ttl_seconds is None else max(0, stale_ttl_seconds)
+    max_age_s = max(ttl_seconds, stale_ttl)
     try:
         from app.models.tally_warehouse import DimTallyStockItem, TallySyncWatermark
         from app.services.tally.tally_warehouse_sync import analytics_session
         async with analytics_session(organization_id, company.id) as ro_db:
             wm = await ro_db.scalar(select(TallySyncWatermark))
-            if wm is None or wm.masters_synced_at is None:
+            synced_at = (wm.masters_synced_at or wm.last_synced_at) if wm is not None else None
+            if synced_at is None:
                 return None
-            synced_at = wm.masters_synced_at
             if synced_at.tzinfo is None:
                 synced_at = synced_at.replace(tzinfo=timezone.utc)
-            age_s = (datetime.now(timezone.utc) - synced_at).total_seconds()
-            if age_s > ttl_seconds:
+            age_s = max(0.0, (datetime.now(timezone.utc) - synced_at).total_seconds())
+            if age_s > max_age_s:
                 return None
+            is_stale = age_s > ttl_seconds
             rows = list((await ro_db.scalars(
                 select(DimTallyStockItem)
                 .where(DimTallyStockItem.is_deleted.is_(False))
@@ -62,7 +107,10 @@ async def _read_warehouse_stock_fast(organization_id: str, company, ttl_seconds:
                 qty_str = _fmt_stock_qty(s.closing_qty)
                 unit = (s.base_unit or '').strip()
                 raw_q = f"{qty_str} {unit}".strip() if qty_str is not None else ''
-                items.append({'item': s.name, 'quantity': qty_str, 'unit': unit, 'raw_quantity': raw_q})
+                entry = {'item': s.name, 'quantity': qty_str, 'unit': unit, 'raw_quantity': raw_q}
+                if include_values:
+                    entry['closing_value'] = str(s.closing_value) if s.closing_value is not None else None
+                items.append(entry)
             iso_ts = synced_at.isoformat()
             return {
                 'company_id': company.id,
@@ -71,9 +119,16 @@ async def _read_warehouse_stock_fast(organization_id: str, company, ttl_seconds:
                 'items': items,
                 'as_of': synced_at.astimezone(ZoneInfo('Asia/Kolkata')).date().isoformat(),
                 'data_source': 'warehouse_rls',
+                'stale': is_stale,
+                'age_seconds': int(age_s),
+                'alter_id': wm.last_master_alter_id,
                 'synced_at': iso_ts,
                 'last_synced_at': iso_ts,
-                'note': f'Last synced warehouse stock ({iso_ts}).',
+                'note': (
+                    f'Stale warehouse stock (last synced {iso_ts}); background refresh queued.'
+                    if is_stale
+                    else f'Last synced warehouse stock ({iso_ts}).'
+                ),
             }
     except Exception as exc:
         logger.debug('tally_stock_warehouse_fastpath_skipped company=%s err_type=%s', company.id, type(exc).__name__)
@@ -231,6 +286,9 @@ async def read_stock(db, principal, parsed, scope=None):
             if device.revoked or device.credential_hash != old_hash:
                 permitted -= {c.id for c in scope if c.device_id == device.id}
     results = [r if r['company_id'] in permitted else {'company_id': r['company_id'], 'company': r['company'], 'status': 'unavailable', 'items': []} for r in results]
+    for r in results:
+        if r.get('data_source') == 'warehouse_rls' and r.get('stale') is True:
+            await _trigger_background_stock_refresh(db, r['company_id'])
     companies={c.id:c for c in scope}
     for r in results:
         if r['status']=='ok':
@@ -239,13 +297,14 @@ async def read_stock(db, principal, parsed, scope=None):
     partial = any(r['status'] in ('unavailable', 'ambiguous') for r in results)
     has_saved=any(r.get('data_source')=='saved' for r in results)
     has_wh=any(r.get('data_source')=='warehouse_rls' for r in results)
+    has_stale_wh=any(r.get('data_source')=='warehouse_rls' and r.get('stale') for r in results)
     has_live=any(r.get('data_source')=='live' for r in results)
     if partial:
         lines = ['Kuch companies ka live stock abhi verify nahi ho paya — jo verified data mila hai woh neeche hai:']
     elif has_saved:
         lines = ['Yeh raha aapka Tally stock (is mein last synced data bhi shaamil hai):']
     elif has_wh and not has_live:
-        lines = ['Yeh raha aapka synced warehouse Tally stock:']
+        lines = ['Yeh raha aapka last synced warehouse Tally stock (stale — background refresh queued):' if has_stale_wh else 'Yeh raha aapka synced warehouse Tally stock:']
     elif has_wh:
         lines = ['Yeh raha aapka Tally stock (is mein synced warehouse data bhi shaamil hai):']
     else:
@@ -261,7 +320,12 @@ async def read_stock(db, principal, parsed, scope=None):
                 lines.append(f"- {i['item']} — {qty} {unit}".strip())
             if not r['items']:lines.append('Is company mein koi stock item nahi mila.')
             if r.get('data_source')=='saved':lines.append(f"Last synced: {r['last_synced_at']} · {r['reason']}")
-            elif r.get('data_source')=='warehouse_rls':lines.append(f"Last synced warehouse stock ({r['synced_at']})")
+            elif r.get('data_source')=='warehouse_rls':
+                lines.append(
+                    f"Last synced warehouse stock ({r['synced_at']}) — stale; background refresh queued"
+                    if r.get('stale')
+                    else f"Last synced warehouse stock ({r['synced_at']})"
+                )
         elif r['status'] == 'ok':
             i = r['items'][0]
             qty = i['quantity'] if i['quantity'] is not None else i['raw_quantity']
@@ -281,7 +345,11 @@ async def read_stock(db, principal, parsed, scope=None):
     if has_saved:
         lines.append('\nHar company ka sync time alag hai; alag companies ka combined total nahi joda gaya hai.')
     elif has_wh and not has_live:
-        lines.append('\nYeh quantities fresh warehouse sync se li gayi hain (alag companies ka combined total nahi joda gaya hai).')
+        lines.append(
+            '\nYeh quantities last synced warehouse snapshot se li gayi hain (stale — background refresh queued hai; alag companies ka combined total nahi joda gaya hai).'
+            if has_stale_wh
+            else '\nYeh quantities fresh warehouse sync se li gayi hain (alag companies ka combined total nahi joda gaya hai).'
+        )
     elif len(results) > 1:
         lines.append(f"\nSabhi quantities {as_of} ke Tally read ke hisaab se hain (alag companies ka combined total nahi joda gaya hai).")
     else:
@@ -294,12 +362,15 @@ async def read_stock(db, principal, parsed, scope=None):
     )
     top_label = (
         'Tally saved/live read' if has_saved
+        else 'Tally warehouse sync (stale)' if (has_wh and not has_live and has_stale_wh)
         else 'Tally warehouse sync' if (has_wh and not has_live)
         else 'Tally warehouse/live read' if has_wh
         else 'Tally live read'
     )
     response = {'response': '\n'.join(lines), 'source': top_label, 'data_source': top_source, 'stock_results': results,
                 'coverage': {'requested': len(scope), 'checked': sum(r['status'] != 'unavailable' for r in results), 'partial': partial}, 'tally_choices': choices}
+    if has_wh:
+        response['stale'] = has_stale_wh
     response['coverage']['live_checked']=sum(r.get('data_source')=='live' for r in results)
     response['coverage']['saved_checked']=sum(r.get('data_source')=='saved' for r in results)
     response['coverage']['warehouse_checked']=sum(r.get('data_source')=='warehouse_rls' for r in results)

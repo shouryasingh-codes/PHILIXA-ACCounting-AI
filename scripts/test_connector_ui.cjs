@@ -330,6 +330,22 @@ async function flush(){for(let i=0;i<12;i++)await Promise.resolve();}
     assert.doesNotMatch(whFlat,/Live read/);
     assert.match(whMsg.textContent,/synced Tally warehouse/);
     assert.doesNotMatch(whMsg.textContent,/live Tally/);
+    // PERF-CL-3: stale warehouse stock pill/timestamp/summary and stale analytics_report header
+    const staleTools=new Node(),staleMsg=new Node();
+    window.renderBusinessTally(staleTools,{stock_results:[{company:'Philixa Test',status:'all',data_source:'warehouse_rls',stale:true,synced_at:'2026-12-28T09:00:00Z',items:[{item:'Cement',quantity:'25',unit:'bags',raw_quantity:'25 bags'}]}]},{...callbacks,renderMessageText:t=>{staleMsg.textContent=t;}});
+    const staleFlat=walk(staleTools).map(n=>n.textContent||'').join(' ');
+    assert.match(staleFlat,/Warehouse \(stale\)/);
+    assert.match(staleFlat,/Warehouse synced \(stale\)/);
+    assert.doesNotMatch(staleFlat,/Live read|Live Tally/);
+    assert.match(staleMsg.textContent,/last synced Tally warehouse/i);
+    assert.match(staleMsg.textContent,/stale/i);
+    assert.doesNotMatch(staleMsg.textContent,/live Tally/);
+    const staleRepTools=new Node();
+    window.renderBusinessTally(staleRepTools,{data_source:'warehouse_rls',stale:true,analytics_report:{title:'Stock summary',company:'Philixa Test',stale:true,synced_at:'2026-12-28T09:00:00Z',alter_id:263,total_rows:1,columns:['Stock Item','Closing Qty','Closing Value'],rows:[['Cement','25 bags','₹8,750']],note:'Stale warehouse stock (last synced 2026-12-28T09:00:00Z); background refresh queued.'}},callbacks);
+    const staleRepFlat=walk(staleRepTools).map(n=>n.textContent||'').join(' ');
+    assert.match(staleRepFlat,/Warehouse \(stale · .*AlterID #263\)/);
+    assert.match(staleRepFlat,/Stale warehouse stock/);
+    assert.doesNotMatch(staleRepFlat,/Live read/);
   }
   // CL-3 B-12: hide Ref GUID in UI table (retained in CSV), apply .is-num to currency cells, render summary_rows in tfoot
   {

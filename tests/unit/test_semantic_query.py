@@ -2097,3 +2097,703 @@ async def test_cl3_b13_route_timing_telemetry_and_deferred_ledger_groups(monkeyp
     await br.route(db, principal, req2)
     grp_mock.assert_awaited_once_with("org-1", "c" * 32)
     assert next(iter(rows_by_id.values())).telemetry["path"] == "model"
+
+
+def test_perf_cl1_groq_routing_schema_flat_strict_and_token_budget():
+    from jsonschema import Draft202012Validator
+    from app.ai import engine_manager, groq_gateway
+    from app.services.routing import intent_router_model as irm
+
+    schema = irm.groq_routing_schema()
+    body = irm.payload("Trial Balance dikhao", {})
+    assert body["response_format"]["json_schema"]["strict"] is True
+    assert body["response_format"]["json_schema"]["schema"] == schema
+
+    forbidden_keys = {
+        "$defs",
+        "$ref",
+        "anyOf",
+        "minimum",
+        "maximum",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+        "multipleOf",
+        "format",
+    }
+
+    def _walk(node, path="root"):
+        if isinstance(node, list):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]")
+            return
+        if not isinstance(node, dict):
+            return
+        for fk in forbidden_keys:
+            assert fk not in node, f"forbidden key {fk!r} at {path}"
+        t_val = node.get("type")
+        is_obj = t_val == "object" or (isinstance(t_val, list) and "object" in t_val)
+        if is_obj and isinstance(node.get("properties"), dict):
+            assert node.get("additionalProperties") is False, f"additionalProperties missing/true at {path}"
+            assert node.get("required") == list(node["properties"]), f"required mismatch at {path}"
+        for k, v in node.items():
+            _walk(v, f"{path}.{k}")
+
+    _walk(schema)
+    Draft202012Validator.check_schema(schema)
+
+    props = schema["properties"]
+    for arr_field in ("document_fields", "master_targets", "restrictions", "explicit_fields"):
+        assert props[arr_field]["type"] == ["array", "null"], f"{arr_field} must allow null"
+
+    for obj_field in ("supplier_question", "analytics", "time_period"):
+        assert props[obj_field]["type"] == ["object", "null"], f"{obj_field} must be nullable object"
+        assert isinstance(props[obj_field].get("properties"), dict)
+        assert props[obj_field]["additionalProperties"] is False
+        assert props[obj_field]["required"] == list(props[obj_field]["properties"])
+
+    a_props = props["analytics"]["properties"]
+    for arr_field in ("metrics", "dimensions", "filters", "having"):
+        assert a_props[arr_field]["type"] == ["array", "null"], f"analytics.{arr_field} must allow null"
+    for bool_field in ("clear_filters", "clear_period"):
+        assert a_props[bool_field]["type"] == ["boolean", "null"], f"analytics.{bool_field} must allow null"
+    assert a_props["filters"]["items"]["properties"]["values"]["type"] == ["array", "null"]
+
+    # Chesterton's Fence: routing_schema() and gemini_wire_schema() stay untouched.
+    base_schema = irm.routing_schema()
+    assert "$defs" in base_schema
+    g_schema = engine_manager.gemini_wire_schema(base_schema)
+    assert g_schema["properties"]["explicit_fields"]["items"]["required"] == ["path", "value", "quote"]
+
+    assert groq_gateway.estimate(body) < 2900
+
+
+def test_perf_cl1_null_vs_empty_list_differential_equivalence():
+    import json
+    from jsonschema import Draft202012Validator
+    from app.services.routing import intent_router as ir, intent_router_model as irm
+
+    validator = Draft202012Validator(irm.groq_routing_schema())
+
+    cases = [
+        (
+            "Trial Balance dikhao",
+            {
+                "intent": "report_read",
+                "supplier_question": None,
+                "context_relation": "standalone",
+                "document_draft_id": None,
+                "document_fields": None,
+                "master_targets": None,
+                "restrictions": None,
+                "item_name": None,
+                "party_name": None,
+                "report": "get_trial_balance",
+                "detail_level": None,
+                "analytics": None,
+                "explicit_fields": None,
+                "time_period": None,
+                "clarification": None,
+                "conversational_reply": None,
+            },
+            {
+                "intent": "report_read",
+                "supplier_question": None,
+                "context_relation": "standalone",
+                "document_draft_id": None,
+                "document_fields": [],
+                "master_targets": [],
+                "restrictions": [],
+                "item_name": None,
+                "party_name": None,
+                "report": "get_trial_balance",
+                "detail_level": None,
+                "analytics": None,
+                "explicit_fields": [],
+                "time_period": None,
+                "clarification": None,
+                "conversational_reply": None,
+            },
+        ),
+        (
+            "Cement ka average purchase rate kya hai?",
+            {
+                "intent": "analytics_query",
+                "supplier_question": None,
+                "context_relation": "standalone",
+                "document_draft_id": None,
+                "document_fields": None,
+                "master_targets": None,
+                "restrictions": None,
+                "item_name": None,
+                "party_name": None,
+                "report": None,
+                "detail_level": None,
+                "analytics": {
+                    "op": "query",
+                    "dataset": "purchase_items",
+                    "metrics": ["avg_rate"],
+                    "dimensions": ["item_name", "unit"],
+                    "filters": [{"field": "item_name", "op": "eq", "value": "Cement", "values": None}],
+                    "having": None,
+                    "order_by": None,
+                    "order_dir": None,
+                    "limit": None,
+                    "clear_filters": None,
+                    "clear_period": None,
+                },
+                "explicit_fields": None,
+                "time_period": None,
+                "clarification": None,
+                "conversational_reply": None,
+            },
+            {
+                "intent": "analytics_query",
+                "supplier_question": None,
+                "context_relation": "standalone",
+                "document_draft_id": None,
+                "document_fields": [],
+                "master_targets": [],
+                "restrictions": [],
+                "item_name": None,
+                "party_name": None,
+                "report": None,
+                "detail_level": None,
+                "analytics": {
+                    "op": "query",
+                    "dataset": "purchase_items",
+                    "metrics": ["avg_rate"],
+                    "dimensions": ["item_name", "unit"],
+                    "filters": [{"field": "item_name", "op": "eq", "value": "Cement", "values": None}],
+                    "having": [],
+                    "order_by": None,
+                    "order_dir": None,
+                    "limit": None,
+                    "clear_filters": False,
+                    "clear_period": False,
+                },
+                "explicit_fields": [],
+                "time_period": None,
+                "clarification": None,
+                "conversational_reply": None,
+            },
+        ),
+    ]
+
+    for prompt, payload_null, payload_empty in cases:
+        assert list(validator.iter_errors(payload_null)) == [], f"null payload invalid for {prompt!r}"
+        assert list(validator.iter_errors(payload_empty)) == [], f"empty payload invalid for {prompt!r}"
+
+        wire_null = irm.WireRoute.model_validate_json(json.dumps(payload_null))
+        wire_empty = irm.WireRoute.model_validate_json(json.dumps(payload_empty))
+
+        dec_null = irm.resolve(wire_null, {}, prompt)
+        dec_empty = irm.resolve(wire_empty, {}, prompt)
+        ir.validate_evidence(dec_null, prompt, {})
+        ir.validate_evidence(dec_empty, prompt, {})
+        assert dec_null.model_dump() == dec_empty.model_dump()
+
+
+@pytest.mark.asyncio
+async def test_perf_cl1_bounded_failover_budget_and_sanitized_logging(monkeypatch, caplog):
+    import json
+    import logging
+    import urllib.error
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+    from app.ai import engine_manager, groq_gateway
+    from app.ai.provider import AIExtractionError
+    from app.services.routing import intent_router_model as irm
+
+    monkeypatch.setattr(irm, "ready", lambda: True)
+    monkeypatch.setattr(engine_manager, "get_active_engine", AsyncMock(return_value="groq"))
+    monkeypatch.setattr(groq_gateway, "enabled", lambda: True)
+    monkeypatch.setattr(
+        irm,
+        "GroqProvider",
+        lambda _s: SimpleNamespace(base_url="https://api.groq.com/openai/v1/chat/completions"),
+    )
+    monkeypatch.setenv("PHILIXA_CROSS_PROVIDER_FAILOVER", "1")
+    monkeypatch.delenv("PHILIXA_ROUTER_GROQ_FAILOVER_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("PHILIXA_ROUTER_GROQ_TOTAL_BUDGET_SECONDS", raising=False)
+
+    # Subtest A: Groq-only mode keeps timeout_seconds=7
+    monkeypatch.setattr(
+        irm,
+        "get_settings",
+        lambda: SimpleNamespace(
+            ai_api_key="sk-secret-key",
+            groq_api_key="",
+            gemini_api_key="",
+            ai_economy_model="openai/gpt-oss-20b",
+        ),
+    )
+    seen_groq_timeouts = []
+
+    def _fake_post_ok(url, payload, headers, timeout_seconds=None, max_attempts=None):
+        seen_groq_timeouts.append(timeout_seconds)
+        return {
+            "choices": [
+                {
+                    "finish_reason": "stop",
+                    "message": {
+                        "content": json.dumps({"intent": "report_read", "report": "get_trial_balance"})
+                    },
+                }
+            ],
+            "usage": {"total_tokens": 50},
+        }
+
+    monkeypatch.setattr(irm, "_post_json", _fake_post_ok)
+    dec_a, _ = await irm.classify("Trial Balance dikhao", {}, "a" * 32)
+    assert dec_a.intent == "report_read"
+    assert seen_groq_timeouts == [7]
+
+    # Subtest B: Dual-provider failover uses tight budget and sanitized diagnostic log
+    monkeypatch.setattr(
+        irm,
+        "get_settings",
+        lambda: SimpleNamespace(
+            ai_api_key="sk-secret-key",
+            groq_api_key="",
+            gemini_api_key="gk-secret",
+            ai_economy_model="openai/gpt-oss-20b",
+        ),
+    )
+    seen_groq_timeouts.clear()
+    seen_gemini_timeouts = []
+
+    def _fake_post_400(url, payload, headers, timeout_seconds=None, max_attempts=None):
+        seen_groq_timeouts.append(timeout_seconds)
+        err = AIExtractionError("Groq request rejected: HTTP 400")
+        err.status_code = 400
+        err.provider_code = "json_validate_failed"
+        err.output_structure = {
+            "json_valid": True,
+            "schema_error_count": 1,
+            "schema_errors": [{"path": ["analytics"], "validator": "type"}],
+        }
+        cause = urllib.error.HTTPError(url, 400, "Bad Request", {}, None)
+        raise err from cause
+
+    async def _fake_gemini(message, context, *, timeout_seconds=12):
+        seen_gemini_timeouts.append(timeout_seconds)
+        return (
+            json.dumps({"intent": "report_read", "report": "get_trial_balance"}),
+            {"usage": {"input_tokens": 10}},
+        )
+
+    monkeypatch.setattr(irm, "_post_json", _fake_post_400)
+    monkeypatch.setattr(irm, "_classify_gemini", _fake_gemini)
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="app.services.routing.intent_router_model"):
+        dec_b, usage_b = await irm.classify("Trial Balance dikhao", {}, "b" * 32)
+
+    assert dec_b.intent == "report_read"
+    assert seen_groq_timeouts == [5]
+    assert len(seen_gemini_timeouts) == 1
+    assert 4.0 <= seen_gemini_timeouts[0] <= 8.0
+    assert usage_b["provider"] == "gemini"
+    assert usage_b["selected_provider"] == "groq"
+    assert usage_b["failover_from"] == "groq"
+    assert usage_b["failover_reason"] == "http_400"
+
+    joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+    assert "groq_router_error" in joined_logs
+    assert "status=400" in joined_logs
+    assert "provider_code=json_validate_failed" in joined_logs
+    assert "schema_errors" in joined_logs
+    assert "Trial Balance" not in joined_logs
+    assert "sk-secret" not in joined_logs
+    assert "gk-secret" not in joined_logs
+
+    # Subtest C: Slow Groq stall near 5.5s leaves remaining <= 6.6s (and >= 4.0s) for Gemini
+    clock = {"t": 100.0}
+
+    def _fake_monotonic():
+        return clock["t"]
+
+    def _fake_post_slow_400(url, payload, headers, timeout_seconds=None, max_attempts=None):
+        clock["t"] += 5.5
+        _fake_post_400(url, payload, headers, timeout_seconds=timeout_seconds, max_attempts=max_attempts)
+
+    seen_gemini_timeouts.clear()
+    monkeypatch.setattr(irm.time, "monotonic", _fake_monotonic)
+    monkeypatch.setattr(irm, "_post_json", _fake_post_slow_400)
+    await irm.classify("Trial Balance dikhao", {}, "c" * 32)
+    assert len(seen_gemini_timeouts) == 1
+    assert 4.0 <= seen_gemini_timeouts[0] <= 6.6
+
+
+@pytest.mark.asyncio
+async def test_perf_cl3_stock_warehouse_swr_fresh_stale_expired_and_live_verify(monkeypatch):
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.tally import tally_stock, tally_sync, tally_warehouse_sync
+
+    monkeypatch.setenv("PHILIXA_STOCK_WAREHOUSE_TTL_SECONDS", "300")
+    monkeypatch.setenv("PHILIXA_STOCK_WAREHOUSE_STALE_TTL_SECONDS", "86400")
+    monkeypatch.setenv("PHILIXA_STOCK_STALE_REFRESH_COOLDOWN_SECONDS", "60")
+    tally_stock._STALE_REFRESH_LAST_TRIGGERED.clear()
+
+    now_utc = datetime.now(timezone.utc)
+    state = {"synced_at": now_utc - timedelta(seconds=60)}
+
+    class _FakeScalars:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return list(self._rows)
+
+    class _FakeRODB:
+        async def scalar(self, stmt):
+            return SimpleNamespace(
+                masters_synced_at=state["synced_at"],
+                last_synced_at=state["synced_at"],
+                last_master_alter_id=263,
+            )
+
+        async def scalars(self, stmt):
+            return _FakeScalars([
+                SimpleNamespace(name="Cement", closing_qty=Decimal("25.0000"), base_unit="bags", closing_value=Decimal("-8750.00")),
+                SimpleNamespace(name="LED Monitor", closing_qty=Decimal("12.0000"), base_unit="Nos", closing_value=Decimal("-91200.00")),
+            ])
+
+    @asynccontextmanager
+    async def _fake_analytics_session(org_id, comp_id):
+        yield _FakeRODB()
+
+    comp = SimpleNamespace(
+        id="c1" * 16,
+        organization_id="org1",
+        name="Philixa Test",
+        identity="guid-1",
+        device_id="dev1",
+        enabled=True,
+    )
+    dev = SimpleNamespace(id="dev1", organization_id="org1", revoked=False, credential_hash="cred-1")
+    update_calls = []
+
+    class _FakeDB:
+        async def get(self, model, ident):
+            return dev
+
+        async def refresh(self, obj):
+            return None
+
+        async def execute(self, stmt):
+            update_calls.append(stmt)
+            return SimpleNamespace(rowcount=1)
+
+    stamp_ist = now_utc.astimezone(tally_stock.ZoneInfo("Asia/Kolkata")).date().isoformat()
+    live_mock = AsyncMock(return_value={
+        "company": comp.name,
+        "identity": comp.identity,
+        "as_of": stamp_ist,
+        "items": [{"item": "Cement", "quantity": "30", "unit": "bags", "raw_quantity": "30 bags"}],
+    })
+    monkeypatch.setattr(tally_warehouse_sync, "analytics_session", _fake_analytics_session)
+    monkeypatch.setattr(tally_stock, "resolve_scope", AsyncMock(return_value=[comp]))
+    monkeypatch.setattr(tally_stock, "read_complete_stock", live_mock)
+    monkeypatch.setattr(tally_sync, "saved_snapshot", AsyncMock(return_value=None))
+
+    principal = SimpleNamespace(organization_id="org1", user_id="u1", role="owner")
+    parsed = SimpleNamespace(
+        unsupported_reason=None, godown=None, company_scope="all",
+        company_query=None, company_id=None, item_name="*", live_verify=False,
+    )
+
+    # 1. Fresh (age = 60s <= 300s): warehouse_rls, stale=False, no live read, no refresh UPDATE
+    fresh_iso = state["synced_at"].isoformat()
+    r_fresh = await tally_stock.read_stock(_FakeDB(), principal, parsed)
+    assert r_fresh["data_source"] == "warehouse_rls"
+    assert r_fresh["stale"] is False
+    assert r_fresh["stock_results"][0]["stale"] is False
+    assert r_fresh["stock_results"][0]["synced_at"] == fresh_iso
+    assert live_mock.await_count == 0
+    assert len(update_calls) == 0
+
+    # 2. Stale within SWR (age = 1800s): serves stale warehouse_rls honestly + 1 throttled refresh UPDATE
+    state["synced_at"] = now_utc - timedelta(seconds=1800)
+    stale_iso = state["synced_at"].isoformat()
+    r_stale = await tally_stock.read_stock(_FakeDB(), principal, parsed)
+    assert r_stale["data_source"] == "warehouse_rls"
+    assert r_stale["stale"] is True
+    assert r_stale["stock_results"][0]["stale"] is True
+    assert r_stale["stock_results"][0]["synced_at"] == stale_iso
+    assert stale_iso in r_stale["response"]
+    assert "stale" in r_stale["response"].casefold()
+    assert "fresh warehouse sync" not in r_stale["response"].casefold()
+    assert "live tally" not in r_stale["response"].casefold()
+    assert live_mock.await_count == 0
+    assert len(update_calls) == 1
+
+    # Immediate repeat within 60s cooldown STILL serves stale snapshot without 2nd UPDATE
+    r_stale_2 = await tally_stock.read_stock(_FakeDB(), principal, parsed)
+    assert r_stale_2["data_source"] == "warehouse_rls"
+    assert r_stale_2["stale"] is True
+    assert r_stale_2["stock_results"][0]["synced_at"] == stale_iso
+    assert live_mock.await_count == 0
+    assert len(update_calls) == 1
+
+    # 3. Expired beyond SWR (age = 90000s > 86400s): falls through to live read_complete_stock
+    state["synced_at"] = now_utc - timedelta(seconds=90000)
+    r_exp = await tally_stock.read_stock(_FakeDB(), principal, parsed)
+    assert r_exp["data_source"] == "live"
+    assert live_mock.await_count == 1
+
+    # 4. Explicit live_verify=True bypasses even fresh warehouse (age = 10s)
+    state["synced_at"] = now_utc - timedelta(seconds=10)
+    parsed_live = SimpleNamespace(**{**parsed.__dict__, "live_verify": True})
+    r_lv = await tally_stock.read_stock(_FakeDB(), principal, parsed_live)
+    assert r_lv["data_source"] == "live"
+    assert live_mock.await_count == 2
+
+    # 5. TTL=0 disables warehouse fast path completely
+    monkeypatch.setenv("PHILIXA_STOCK_WAREHOUSE_TTL_SECONDS", "0")
+    r_off = await tally_stock.read_stock(_FakeDB(), principal, parsed)
+    assert r_off["data_source"] == "live"
+    assert live_mock.await_count == 3
+
+
+@pytest.mark.asyncio
+async def test_perf_cl3_undated_vs_dated_get_stock_summary_warehouse_and_live(monkeypatch):
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timedelta, timezone
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from app.services.purchase import purchase_draft_service as drafts
+    from app.services.routing import business_router
+    from app.services.routing.intent_router import ReportDate, RouteDecision
+    from app.services.tally import tally_mcp_service, tally_stock, tally_warehouse_sync
+
+    monkeypatch.setenv("PHILIXA_STOCK_WAREHOUSE_TTL_SECONDS", "300")
+    monkeypatch.setenv("PHILIXA_STOCK_WAREHOUSE_STALE_TTL_SECONDS", "86400")
+    tally_stock._STALE_REFRESH_LAST_TRIGGERED.clear()
+
+    stale_ts = datetime.now(timezone.utc) - timedelta(seconds=1800)
+    stale_iso = stale_ts.isoformat()
+    state = {"has_data": True}
+
+    class _FakeScalars:
+        def __init__(self, rows):
+            self._rows = rows
+
+        def all(self):
+            return list(self._rows)
+
+    class _FakeRODB:
+        async def scalar(self, stmt):
+            if not state["has_data"]:
+                return None
+            return SimpleNamespace(
+                masters_synced_at=stale_ts,
+                last_synced_at=stale_ts,
+                last_master_alter_id=263,
+            )
+
+        async def scalars(self, stmt):
+            return _FakeScalars([
+                SimpleNamespace(name="LED Monitor", closing_qty=Decimal("12.0000"), base_unit="Nos", closing_value=Decimal("-91200.00")),
+            ])
+
+    @asynccontextmanager
+    async def _fake_analytics_session(org_id, comp_id):
+        yield _FakeRODB()
+
+    comp = SimpleNamespace(
+        id="c2" * 16,
+        organization_id="org1",
+        name="Philixa Test",
+        identity="guid-2",
+        device_id="dev1",
+        enabled=True,
+    )
+    update_calls = []
+
+    class _FakeDB:
+        async def execute(self, stmt):
+            update_calls.append(stmt)
+            return SimpleNamespace(rowcount=1)
+
+    read_report_mock = AsyncMock(return_value={
+        "capability": "read_result",
+        "mcp_report": {
+            "company": "Philixa Test",
+            "title": "Stock summary",
+            "columns": ["NAME", "CLOSINGBALANCE", "CLOSINGVALUE"],
+            "rows": [["LED Monitor", "12 Nos", "₹91,200"]],
+            "total_rows": 1,
+            "read_at": datetime.now(timezone.utc).isoformat(),
+            "arguments": {"asOf": "28-12-2026"},
+        },
+    })
+    monkeypatch.setattr(drafts, "company_for", AsyncMock(return_value=comp))
+    monkeypatch.setattr(tally_warehouse_sync, "analytics_session", _fake_analytics_session)
+    monkeypatch.setattr(tally_mcp_service, "read_report", read_report_mock)
+
+    principal = SimpleNamespace(organization_id="org1", user_id="u1", role="owner")
+    ctx = {"company_id": comp.id, "company_name": comp.name, "today_date": "2026-12-28"}
+
+    # 1. Undated get_stock_summary serves stale warehouse analytics_report honestly + triggers refresh
+    d_undated = RouteDecision(
+        intent="report_read", relation="standalone", handler="domain_read",
+        report="get_stock_summary", reason="stock_summary",
+    )
+    res_wh = await business_router._dispatch_report_read(_FakeDB(), principal, d_undated, ctx, message="Tally stock dikhao")
+    assert res_wh["data_source"] == "warehouse_rls"
+    assert res_wh["stale"] is True
+    assert res_wh["synced_at"] == stale_iso
+    assert "analytics_report" in res_wh and "mcp_report" not in res_wh
+    assert res_wh["analytics_report"]["stale"] is True
+    assert res_wh["analytics_report"]["synced_at"] == stale_iso
+    assert res_wh["analytics_report"]["rows"] == [["LED Monitor", "12 Nos", "₹91,200"]]
+    assert "Source: Live Tally" not in res_wh["response"]
+    assert read_report_mock.await_count == 0
+    assert len(update_calls) == 1
+
+    # 2. Dated get_stock_summary MUST stay live
+    d_dated = RouteDecision(
+        intent="report_read", relation="standalone", handler="domain_read",
+        report="get_stock_summary",
+        report_dates=[ReportDate(field="as_of", value="2026-12-28", quote="Aaj")],
+        reason="dated_stock_summary",
+    )
+    res_dated = await business_router._dispatch_report_read(_FakeDB(), principal, d_dated, ctx, message="Aaj ki closing Stock Summary dikhao")
+    assert res_dated["data_source"] == "live"
+    assert "mcp_report" in res_dated
+    assert read_report_mock.await_count == 1
+
+    # 3. Explicit live-verify message MUST stay live
+    res_live_msg = await business_router._dispatch_report_read(_FakeDB(), principal, d_undated, ctx, message="Abhi live Tally se stock summary verify karo")
+    assert res_live_msg["data_source"] == "live"
+    assert read_report_mock.await_count == 2
+
+    # 4. Never-synced / empty warehouse falls through cleanly to live MCP read_report
+    state["has_data"] = False
+    res_empty = await business_router._dispatch_report_read(_FakeDB(), principal, d_undated, ctx, message="Tally stock dikhao")
+    assert res_empty["data_source"] == "live"
+    assert read_report_mock.await_count == 3
+
+
+def test_perf_cl4_overdue_bills_grain_live_regex_and_cache_bust():
+    from pathlib import Path
+    from app.services.routing import business_router
+    from app.services.routing.intent_router import AnalyticsSpec
+    from app.services.routing.query_orchestrator import _format_analytics_response, compile_analytics_spec
+    from app.services.tally.semantic_query import compile_semantic_query
+
+    # 1. Overdue "bills" without party-summary wording deterministically includes bill_ref
+    spec_party_days = AnalyticsSpec(
+        op="query",
+        dataset="bills_outstanding",
+        metrics=["total_amount", "overdue_amount"],
+        dimensions=["party_name", "overdue_days"],
+        order_by="overdue_days",
+        order_dir="desc",
+        limit=20,
+    )
+    q_bills = compile_analytics_spec(spec_party_days, message="Kaunse bills overdue hain?")
+    assert q_bills.dimensions == ["party_name", "bill_ref", "overdue_days"]
+    sql, _, _, _ = compile_semantic_query(q_bills, today_date="2026-12-28")
+    assert "bill_ref" in sql
+    assert "COUNT(*) OVER() AS _meta_total_rows" in sql
+    assert "SUM(ABS(COALESCE(SUM(vl.amount), 0))) OVER() AS _meta_sum_total_amount" in sql
+    assert "dim_bill_ref ASC NULLS LAST" in sql
+
+    spec_empty_dims = AnalyticsSpec(
+        op="query",
+        dataset="bills_outstanding",
+        metrics=["total_amount", "overdue_amount"],
+        dimensions=[],
+        order_by="overdue_days",
+        order_dir="desc",
+        limit=20,
+    )
+    q_empty = compile_analytics_spec(spec_empty_dims, message="Kaunse bills overdue hain?")
+    assert q_empty.dimensions == ["party_name", "bill_ref", "overdue_days"]
+
+    # Formatted total remains exact ₹4,11,000.20 with total_rows=25 & truncated=True
+    rows_20 = [
+        {
+            "party_name": f"Vendor {i}",
+            "bill_ref": f"B-{i + 1:02d}",
+            "overdue_days": str(88 - i),
+            "total_amount": "1310.11",
+            "overdue_amount": "1310.11",
+        }
+        for i in range(20)
+    ]
+    headline, report = _format_analytics_response(
+        "Philixa Test",
+        q_bills,
+        {
+            "rows": rows_20,
+            "dimensions": list(q_bills.dimensions),
+            "metrics": list(q_bills.metrics),
+            "totals": {"total_amount": "411000.20", "overdue_amount": "411000.20"},
+            "total_rows": 25,
+            "truncated": True,
+            "aging_as_of": "2026-12-28",
+            "watermark": {"last_synced_at": "2026-12-28T09:00:00Z", "last_voucher_alter_id": 38},
+        },
+    )
+    assert "₹4,11,000.20" in headline
+    assert report["total_rows"] == 25
+    assert report["truncated"] is True
+
+    # 2. Party-summary wording keeps party-level grouping (no forced bill_ref)
+    spec_party_only = AnalyticsSpec(
+        op="query",
+        dataset="bills_outstanding",
+        metrics=["total_amount", "overdue_amount"],
+        dimensions=["party_name"],
+        order_by="overdue_amount",
+        order_dir="desc",
+    )
+    for party_msg in (
+        "Party-wise overdue bills dikhao",
+        "Overdue bills by supplier",
+        "Har supplier ke overdue bills total",
+    ):
+        q_p = compile_analytics_spec(spec_party_only, message=party_msg)
+        assert q_p.dimensions == ["party_name"], f"Forced bill_ref for {party_msg!r}"
+
+    # 3. Non-bill wording keeps party-level grouping
+    q_non_bill = compile_analytics_spec(spec_party_only, message="Kaunse suppliers ka payment overdue hai?")
+    assert q_non_bill.dimensions == ["party_name"]
+
+    # 4. Omitting message remains backwards-compatible
+    q_compat = compile_analytics_spec(spec_party_days)
+    assert q_compat.dimensions == ["party_name", "overdue_days"]
+
+    # 5. Narrowed _LIVE_STOCK_VERIFY_RE does not trigger on item names like "fresh atta"
+    for should_not_match in ("fresh atta", "fresh atta kitna hai", "fresh milk stock"):
+        assert not business_router._LIVE_STOCK_VERIFY_RE.search(should_not_match), should_not_match
+    for should_match in (
+        "fresh stock",
+        "fresh tally",
+        "fresh read",
+        "fresh data",
+        "fresh check",
+        "live stock",
+        "real-time stock",
+        "verify stock",
+        "abhi live",
+        "abhi tally se",
+    ):
+        assert business_router._LIVE_STOCK_VERIFY_RE.search(should_match), should_match
+
+    # 6. Cache-bust versions in app/web/index.html
+    html = Path("app/web/index.html").read_text(encoding="utf-8")
+    assert "business-chat.js?v=46" in html
+    assert "business-tally.js?v=69" in html
+    assert "business-chat.js?v=45" not in html
+    assert "business-tally.js?v=68" not in html

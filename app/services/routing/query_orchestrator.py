@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from decimal import Decimal
 import logging
+import re
 from typing import Any
 
 from pydantic import ValidationError
@@ -379,6 +380,15 @@ _DEFAULT_DATASET_METRICS: dict[str, list[str]] = {
     "company_profile": ["voucher_count"],
 }
 
+_BILL_LEVEL_OVERDUE_RE = re.compile(r'\b(?:bills?|invoices?|vouchers?)\b', re.I)
+_PARTY_SUMMARY_RE = re.compile(
+    r'\b(?:party[- ]?wise|supplier[- ]?wise|customer[- ]?wise|vendor[- ]?wise|'
+    r'by\s+(?:party|supplier|customer|vendor)|har\s+(?:party|supplier|customer|vendor)|'
+    r'per\s+(?:party|supplier|customer|vendor)|party\s+summary|supplier\s+summary|total\s+by\s+party)\b',
+    re.I,
+)
+_OVERDUE_WORDING_RE = re.compile(r'\b(?:overdue|pending|due|baaki|baki)\b', re.I)
+
 
 def _spec_filters(spec: AnalyticsSpec) -> list[SemanticFilter]:
     out: list[SemanticFilter] = list(spec.filters or [])
@@ -404,6 +414,7 @@ def compile_analytics_spec(
     *,
     report_dates: list[dict[str, Any]] | None = None,
     prior_query: SemanticQuery | None = None,
+    message: str | None = None,
 ) -> SemanticQuery:
     """Deterministically compile single-call AnalyticsSpec (+ server-resolved report_dates) into SemanticQuery.
 
@@ -491,6 +502,27 @@ def compile_analytics_spec(
         elif not dimensions and any(f.field in ("gst_rate", "hsn_code", "parent_group") for f in new_filters):
             extra_dims = [f.field for f in new_filters if f.field in ("gst_rate", "hsn_code")]
             dimensions = list(dict.fromkeys(["item_name", *extra_dims]))[:4]
+    elif dataset == "bills_outstanding" and message:
+        is_overdue_q = (
+            "overdue_amount" in metrics
+            or "overdue_days" in dimensions
+            or spec.order_by in ("overdue_days", "overdue_amount")
+            or any(f.field in ("overdue_days", "overdue_amount") for f in new_filters)
+            or bool(_OVERDUE_WORDING_RE.search(message))
+        )
+        if (
+            is_overdue_q
+            and _BILL_LEVEL_OVERDUE_RE.search(message)
+            and not _PARTY_SUMMARY_RE.search(message)
+            and "bill_ref" not in dimensions
+        ):
+            if not dimensions:
+                dimensions = ["party_name", "bill_ref", "overdue_days"]
+            elif "party_name" in dimensions:
+                idx = dimensions.index("party_name") + 1
+                dimensions = [*dimensions[:idx], "bill_ref", *dimensions[idx:]][:4]
+            else:
+                dimensions = ["bill_ref", *dimensions][:4]
     filters = new_filters
     order_by = spec.order_by if (spec.order_by in set(metrics) | set(dimensions)) else metrics[0]
     order_dir = spec.order_dir or "desc"
@@ -541,6 +573,7 @@ async def run_analytics_query(
                 analytics_spec,
                 report_dates=report_dates,
                 prior_query=prior_query,
+                message=message,
             )
             clarification_msg = None
         else:

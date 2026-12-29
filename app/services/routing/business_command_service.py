@@ -44,6 +44,7 @@ class CommandFields(BaseModel):
     when: Literal["today", "overdue", "all"] = "all"
     task_id: int | None = Field(default=None, gt=0)
     item_name: str | None = Field(default=None, max_length=200)
+    live_verify: bool = False
     company_query: str | None = Field(default=None, max_length=200)
     company_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     company_scope: Literal['all', 'named'] = 'all'

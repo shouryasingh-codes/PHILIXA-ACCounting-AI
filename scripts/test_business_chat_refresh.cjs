@@ -291,5 +291,50 @@ async function flush(){for(let i=0;i<150;i++)await Promise.resolve();}
     assert.match(msgTxt,/synced Tally warehouse/);
     assert.doesNotMatch(msgTxt,/live Tally/);
   }
+  // PERF-CL-3: displayTextFor stale warehouse_rls summary text
+  {
+    setServerMessages([{role:'assistant',text:'raw',data:{stock_results:[{company:'Philixa Test',status:'all',data_source:'warehouse_rls',stale:true,synced_at:'2026-12-28T09:00:00Z',items:[{item:'Cement',quantity:'25',unit:'bags'}]}]}}]);
+    const staleChat=page(emptyTabStorage);await flush();
+    const staleTxt=staleChat.get('businessMessages').children[0].querySelector('.business-message-text').textContent;
+    assert.match(staleTxt,/last synced Tally warehouse/i);
+    assert.match(staleTxt,/refresh/i);
+    assert.doesNotMatch(staleTxt,/live Tally/);
+  }
+  // PERF-CL-2: terminal task statuses must NOT attach candidate_task_id (keeps L1 route_cache eligible)
+  {
+    routerEnabled=true;agentEnabled=true;
+    for(const [terminalStatus,prompt] of [['completed','Funds Flow dikhao'],['cancelled','Trial Balance dikhao'],['failed','Payables dikhao']]){
+      setServerMessages([{role:'assistant',text:'Done',data:{...agentResult,task_id:'a'.repeat(32),task_revision:2,status:terminalStatus}}]);
+      const termPage=page(emptyTabStorage);await flush();
+      termPage.get('businessInput').value=prompt;
+      termPage.get('businessComposer').listeners.submit({preventDefault(){}});await flush();
+      assert.equal(agentRequests.at(-1).task_id,undefined,`terminal ${terminalStatus} must not send task_id`);
+      assert.equal(agentRequests.at(-1).candidate_task_id,undefined,`terminal ${terminalStatus} must not send candidate_task_id`);
+    }
+    // Same task_id: earlier needs_input followed by completed must NOT resurrect the older snapshot
+    setServerMessages([
+      {role:'assistant',text:'Asking',data:{...agentResult,task_id:'a'.repeat(32),task_revision:1,status:'needs_input'}},
+      {role:'assistant',text:'Completed',data:{...agentResult,task_id:'a'.repeat(32),task_revision:2,status:'completed'}},
+    ]);
+    const latestWinsPage=page(emptyTabStorage);await flush();
+    latestWinsPage.get('businessInput').value='Funds Flow dikhao';
+    latestWinsPage.get('businessComposer').listeners.submit({preventDefault(){}});await flush();
+    assert.equal(agentRequests.at(-1).candidate_task_id,undefined,'latest completed snapshot for same task_id must suppress candidate_task_id');
+    // Non-terminal active statuses STILL attach candidate_task_id
+    for(const activeStatus of ['needs_input','waiting_context','needs_approval']){
+      setServerMessages([{role:'assistant',text:'Active',data:{...agentResult,task_id:'a'.repeat(32),task_revision:3,status:activeStatus}}]);
+      const activePage=page(emptyTabStorage);await flush();
+      activePage.get('businessInput').value='Funds Flow dikhao';
+      activePage.get('businessComposer').listeners.submit({preventDefault(){}});await flush();
+      assert.equal(agentRequests.at(-1).candidate_task_id,'a'.repeat(32),`active ${activeStatus} must still send candidate_task_id`);
+    }
+    // Explicit card action (context_refresh: true) still sends task_id + expected_revision
+    setServerMessages([{role:'assistant',text:'Card',data:{...agentResult,task_id:'b'.repeat(32),task_revision:5,status:'completed'}}]);
+    const cardRefreshPage=page(emptyTabStorage);await flush();
+    const cardEntry=cardRefreshPage.window.taskCallbacks.find(entry=>entry.data.task_id==='b'.repeat(32));
+    await cardEntry.callbacks.submit('Refresh card',false,{context_refresh:true});await flush();
+    assert.equal(agentRequests.at(-1).task_id,'b'.repeat(32),'explicit context_refresh still targets task_id');
+    assert.equal(agentRequests.at(-1).expected_revision,5,'explicit context_refresh still sends expected_revision');
+  }
   console.log('PASS: chat restore/scope safety plus task creation/resume identity and status-only task polling');
 })().catch(e=>{console.error(e);process.exitCode=1;});

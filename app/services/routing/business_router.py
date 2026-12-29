@@ -26,6 +26,10 @@ _LEDGER_STATEMENT_CANDIDATE_RE = re.compile(
     r'^\s*(.+?)\s+(?:ka|ke|ki|of|for)\s+(?:ledger\s+(?:statement|vouchers?|transactions?|entries|report|account|hisab)|statement|khata|ledger|vouchers?|account\s+statement)\b',
     re.I,
 )
+_LIVE_STOCK_VERIFY_RE = re.compile(
+    r'\b(?:live|real[- ]?time|verify|fresh\s+(?:stock|tally|read|data|check))\b|\babhi\s+(?:live|tally\s+se)\b',
+    re.I,
+)
 
 LEGACY_READS={'supplier_list','supplier_read','customer_list','customer_read','task_list',
               'customer_history','portfolio_history','mcp_read'}
@@ -234,6 +238,88 @@ async def assert_fresh(db,principal,request,context,check_task=True,*,lock_conve
 
 async def _dispatch_report_read(db, principal, decision, context, message=''):
     from datetime import date as _date
+    if (
+        decision.report == 'get_stock_summary'
+        and not decision.report_dates
+        and not _LIVE_STOCK_VERIFY_RE.search(message or '')
+        and context.get('company_id')
+    ):
+        from app.services.tally.tally_stock import (
+            _read_warehouse_stock_fast,
+            _trigger_background_stock_refresh,
+            stock_warehouse_ttl_seconds,
+        )
+        wh_ttl = stock_warehouse_ttl_seconds()
+        if wh_ttl > 0:
+            company_obj = await drafts.company_for(db, principal, context['company_id'])
+            wh = await _read_warehouse_stock_fast(
+                principal.organization_id, company_obj, wh_ttl, include_values=True
+            )
+            if wh is not None:
+                if wh.get('stale'):
+                    await _trigger_background_stock_refresh(db, company_obj.id)
+                from app.services.tally.tally_mcp_reports import _fmt_inr_indian
+                summary_rows = []
+                for it in wh['items']:
+                    qty_txt = it['raw_quantity'] or (
+                        f"{it['quantity']} {it['unit']}".strip() if it.get('quantity') is not None else ''
+                    )
+                    val_txt = ''
+                    raw_val = it.get('closing_value')
+                    if raw_val not in (None, ''):
+                        try:
+                            dec = Decimal(str(raw_val)).copy_abs()
+                            is_int = dec == dec.to_integral_value()
+                            val_txt = _fmt_inr_indian(
+                                dec.quantize(Decimal('1')) if is_int else dec,
+                                show_sign='abs',
+                                min_decimals=0 if is_int else 2,
+                            )
+                        except Exception:
+                            val_txt = str(raw_val)
+                    summary_rows.append([it['item'], qty_txt, val_txt])
+                is_stale = bool(wh.get('stale'))
+                src_tag = (
+                    f"Source: Warehouse (stale · synced {wh['synced_at']})"
+                    if is_stale
+                    else f"Source: Warehouse (synced {wh['synced_at']})"
+                )
+                note_parts = [wh['note'], 'Stock closing values are displayed in INR (positive asset magnitude).']
+                analytics_rep = {
+                    'company': company_obj.name,
+                    'title': 'Stock summary',
+                    'dataset': 'stock_balances',
+                    'columns': ['Stock Item', 'Closing Qty', 'Closing Value'],
+                    'rows': summary_rows,
+                    'total_rows': len(summary_rows),
+                    'truncated': False,
+                    'synced_at': wh['synced_at'],
+                    'alter_id': wh.get('alter_id'),
+                    'stale': is_stale,
+                    'period': None,
+                    'note': ' '.join(p for p in note_parts if p),
+                }
+                lines = [
+                    f"Stock summary — Company: {company_obj.name} | {src_tag}",
+                    f"Warehouse mein {len(summary_rows)} stock items mile (closing stock aur value neeche hai):",
+                ]
+                for r in summary_rows[:20]:
+                    parts = [f"{c}: {v}" for c, v in zip(analytics_rep['columns'], r) if str(v).strip()]
+                    if parts:
+                        lines.append('- ' + ' | '.join(parts))
+                if is_stale:
+                    lines.append('Note: Warehouse snapshot stale hai; background refresh queued hai.')
+                return {
+                    'response': '\n'.join(lines),
+                    'analytics_report': analytics_rep,
+                    'period': {'default': True},
+                    'data_source': 'warehouse_rls',
+                    'stale': is_stale,
+                    'synced_at': wh['synced_at'],
+                    'status': 'completed',
+                    'response_kind': 'domain_read',
+                    'can_resume': False,
+                }
     from app.services.tally.tally_mcp import CONTRACTS
     from app.services.tally.tally_mcp_service import read_report
     from app.services.routing.business_command_service import ParsedCommand
@@ -618,7 +704,10 @@ async def dispatch(db,principal,request,row,decision,context):
             return await _dispatch_report_read(db, principal, decision, context, message=request.text)
         from app.services.agent.task_agent_tools import registry
         tool=next(t for t in registry(db,principal,context['company_id'],{}) if t.name=='read_stock')
-        arguments=tool.arguments.model_validate({'item_name':decision.item_name or '*'}).model_dump()
+        stock_args={'item_name':decision.item_name or '*'}
+        if _LIVE_STOCK_VERIFY_RE.search(request.text or ''):
+            stock_args['live_verify']=True
+        arguments=tool.arguments.model_validate(stock_args).model_dump()
         await tool.authorize(arguments)
         await db.commit()
         result=await tool.execute(arguments)
@@ -733,6 +822,7 @@ async def route(db,principal,request):
         item=request.fields.item_name or '*'
         # Explicit typed UI read is still a read request, never write authority.
         decision=RouteDecision(intent='stock_read',relation='standalone',handler='domain_read',item_name=item,reason='typed_stock_read')
+    in_read_dispatch=False
     try:
         if request.intent=='create_masters' and not request.selection:
             if not (context.get('can_continue') and context.get('task_id') and context.get('draft_id')):
@@ -806,19 +896,34 @@ async def route(db,principal,request):
             await store_cached_route(principal.organization_id,request,context,decision)
             cache_ms+=round((time.monotonic()-t_cache)*1000)
         is_read_only=decision.handler in ('domain_read','direct_reply','clarify')
+        skip_pre_dispatch_commit=is_read_only and path_label in ('route_cache','deterministic') and llm_ms==0
         t_db=time.monotonic()
-        await assert_fresh(db,principal,request,context,check_task=(not is_read_only) and decision.handler=='domain_continuation',lock_conversation=not is_read_only)
-        current_status=await db.scalar(select(BusinessRoute.status).where(BusinessRoute.id==row.id))
-        if current_status not in ('routing','classifying'):raise HTTPException(409,'Routing request no longer current.')
-        row.decision=decision.model_dump(mode='json');row.status='dispatching'
-        if not is_read_only:
+        if skip_pre_dispatch_commit:
+            if path_label=='deterministic':
+                # Preserve direct-call authority revocation check (tested by
+                # test_business_router.py:134 on 'hi') while skipping duplicate
+                # conversation/company/status queries and the intermediate WAL commit.
+                from types import SimpleNamespace
+                from app.jobs.task_agent_jobs import principal_for
+                await principal_for(db,SimpleNamespace(user_id=principal.user_id,organization_id=principal.organization_id,
+                    company_id=context.get('company_id'),state={'session_id':principal.session_id,
+                    'company_identity':context.get('company_identity')}))
+            row.decision=decision.model_dump(mode='json');row.status='dispatching'
+        else:
+            await assert_fresh(db,principal,request,context,check_task=(not is_read_only) and decision.handler=='domain_continuation',lock_conversation=not is_read_only)
+            current_status=await db.scalar(select(BusinessRoute.status).where(BusinessRoute.id==row.id))
+            if current_status not in ('routing','classifying'):raise HTTPException(409,'Routing request no longer current.')
+            row.decision=decision.model_dump(mode='json');row.status='dispatching'
+            if not is_read_only:
+                await db.commit()
+                # Recheck after the commit boundary. Domain services own any mutation.
+                await assert_fresh(db,principal,request,context,decision.handler=='domain_continuation')
             await db.commit()
-            # Recheck after the commit boundary. Domain services own any mutation.
-            await assert_fresh(db,principal,request,context,decision.handler=='domain_continuation')
-        await db.commit()
         db_ms+=round((time.monotonic()-t_db)*1000)
         t_disp=time.monotonic()
+        in_read_dispatch=is_read_only and decision.handler=='domain_read'
         result=await dispatch(db,principal,request,row,decision,context)
+        in_read_dispatch=False
         dispatch_ms=round((time.monotonic()-t_disp)*1000)
         sub_timing=result.get('timing') if isinstance(result,dict) else None
         if isinstance(sub_timing,dict):
@@ -886,8 +991,10 @@ async def route(db,principal,request):
         # Provider failures never silently enter a write workflow or wait loop.
         await db.rollback()
         row=await db.get(BusinessRoute,ident,populate_existing=True)
-        if row.status=='dispatching':
-            if (row.decision or {}).get('handler')=='domain_read':
+        if row.status=='dispatching' or in_read_dispatch:
+            if (row.decision or {}).get('handler')=='domain_read' or in_read_dispatch:
+                if not row.decision and decision is not None:
+                    row.decision=decision.model_dump(mode='json')
                 row.status='failed'
                 row.result={**clarification('Read query abhi process nahi ho paayi. Sawal thoda clear likhkar dubara try karein.','read_dispatch_failed'),'can_retry_routing':True}
                 row.telemetry={**row.telemetry,'failure_type':type(exc).__name__}

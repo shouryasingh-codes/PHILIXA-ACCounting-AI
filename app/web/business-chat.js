@@ -530,8 +530,10 @@
       const partial = results.some(r => r.status === 'unavailable' || r.status === 'ambiguous');
       const hasSaved = results.some(r => r.data_source === 'saved');
       const hasWarehouse = results.some(r => r.data_source === 'warehouse_rls');
+      const hasStaleWarehouse = results.some(r => r.data_source === 'warehouse_rls' && r.stale);
       if (partial) return `Verified companies mein **${totalItems} stock items** mile — kuch companies verify nahi ho payin; details neeche hain:`;
       if (hasSaved) return `Aapke Tally mein **${totalItems} stock items** hain (last synced data ke saath) — neeche puri list dekh sakte hain:`;
+      if (hasStaleWarehouse) return `Aapke last synced Tally warehouse mein **${totalItems} stock items** hain (stale — background refresh chal raha hai; exact sync time neeche hai):`;
       if (hasWarehouse) return `Aapke synced Tally warehouse mein **${totalItems} stock items** hain — neeche closing stock ke saath puri list hai:`;
       return `Aapke live Tally mein **${totalItems} stock items** mile — neeche closing stock ke saath puri list hai:`;
     }
@@ -600,6 +602,8 @@
     const taskTurn=command.task_id?{data:{task_id:command.task_id,task_revision:command.expected_revision}}:lastAssistant?.data?.task_id?lastAssistant:[...transcript].reverse().find(m=>m.role==='assistant'&&m.data?.task_id);
     const agentTask=(!command.intent||command.intent==='create_masters')&&(intentRouterEnabled?!!(command.selection||command.context_refresh||command.task_inline):((taskAgentEnabled&&!!lastAssistant?.data?.task_id)||command.selection||command.context_refresh||command.task_inline))&&(lastAssistant?.data?.task_id||command.selection||command.context_refresh||command.task_inline)?taskTurn?.data:null;
     const inlineNode=agentTask&&command.task_inline?[...messages.children].reverse().find(n=>n.chatRecord?.data?.task_id===agentTask.task_id):null;
+    const terminalTaskStatus=new Set(['completed','cancelled','failed']);
+    const candidateTaskId=intentRouterEnabled&&taskTurn?.data?.task_id&&!terminalTaskStatus.has(taskTurn.data.status)?taskTurn.data.task_id:null;
     const pending=command.purchase_reply||null;
     voice.cancel(); welcome.hidden = true; busy = true;
     const id = epoch;
@@ -620,7 +624,7 @@
           request_id:window.crypto.randomUUID(),evidence_version:pending.evidence_version||lastAssistant?.data?.evidence_version,
           accept_suggestions:!!pending.accept_suggestions,prepare_preview:!!pending.prepare_preview}):{ text, conversation_history: history.filter(turn=>turn.content?.trim()).slice(-10), ...command,
           request_id: command.request_id || window.crypto.randomUUID(),
-          ...(agentTask?{task_id:agentTask.task_id,expected_revision:agentTask.task_revision}:intentRouterEnabled&&taskTurn?.data?.task_id?{candidate_task_id:taskTurn.data.task_id}:{}),
+          ...(agentTask?{task_id:agentTask.task_id,expected_revision:agentTask.task_revision}:candidateTaskId?{candidate_task_id:candidateTaskId}:{}),
           ...(intentRouterEnabled&&/^[a-f0-9]{32}$/.test(conversationId||'')?{conversation_id:conversationId,conversation_revision:conversationRevision}:{}),
           fields:{...(command.fields||{}),...(/^[a-f0-9]{32}$/.test(conversationId||'')?{purchase_context:conversationId}:{})} })
       });
